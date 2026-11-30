@@ -38,6 +38,8 @@ class ComponentName(str, Enum):
     FulfillmentTracker = "FulfillmentTracker"
     # Share links
     ShareLink = "ShareLink"
+    # External store search (M3b)
+    ExternalStoreResults = "ExternalStoreResults"
     # Auth / system
     SignInPrompt = "SignInPrompt"
     ErrorMessage = "ErrorMessage"

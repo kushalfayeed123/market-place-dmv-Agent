@@ -99,20 +99,23 @@ class BackendClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         path_params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> Any:
         actual_path = path
         for key, value in (path_params or {}).items():
             actual_path = actual_path.replace(f"{{{key}}}", str(value))
 
-        headers: dict[str, str] = {
+        req_headers: dict[str, str] = {
             "Accept": "application/json",
             "X-Correlation-ID": correlation_id or uuid.uuid4().hex,
         }
+        if headers:
+            req_headers.update(headers)
         bare = _normalize_token(token)
         if bare:
-            headers["Authorization"] = f"Bearer {bare}"
+            req_headers["Authorization"] = f"Bearer {bare}"
         if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
+            req_headers["Idempotency-Key"] = idempotency_key
 
         is_get = method.upper() == "GET"
         attempts = self._retries + 1 if is_get else 1
@@ -121,7 +124,7 @@ class BackendClient:
         for attempt in range(attempts):
             try:
                 response = await self._client.request(
-                    method=method.upper(), url=actual_path, params=params, json=json_body, headers=headers
+                    method=method.upper(), url=actual_path, params=params, json=json_body, headers=req_headers
                 )
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout, httpx.RemoteProtocolError) as exc:
                 if attempt + 1 >= attempts:

@@ -827,6 +827,7 @@ class Agent:
             "get_fulfillment_status": ComponentName.FulfillmentTracker,
             "create_share_link": ComponentName.ShareLink,
             "resolve_share_link": ComponentName.ProductGrid,
+            "search_external_stores": ComponentName.ExternalStoreResults,
         }
         component = component_map.get(tool_name)
         if not component:

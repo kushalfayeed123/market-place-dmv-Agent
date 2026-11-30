@@ -1,0 +1,289 @@
+"""Renderer: maps ui_directive events → WhatsApp messages (SentMessage records).
+
+Follows plan §7 renderer table. All monetary values use the `display` field
+from tool results; raw minor-unit integers are never echoed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any
+
+from .port import (
+    Button,
+    ListRow,
+    ListSection,
+    SentMessage,
+    truncate_text,
+)
+from .meta import MetaWhatsAppClient
+
+MAX_LIST_ROWS = 10
+MAX_ROW_TITLE = 24
+MAX_ROW_DESCRIPTION = 72
+
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def _format_price(minor_units: int, currency: str) -> str:
+    """Return a display string like '₦1,008' from minor units."""
+    if minor_units <= 0:
+        return "₦0"
+    # Simple formatting: divide by 100, add currency symbol.
+    # The actual currency symbol depends on the locale; we use the ISO code
+    # as a proxy since the WhatsApp UI only supports plain text numbers.
+    amount = minor_units / 100
+    # Format with commas, no trailing zeros beyond 2dp if applicable.
+    if amount == int(amount):
+        formatted = f"{int(amount):,}"
+    else:
+        formatted = f"{amount:,.2f}"
+    return f"{currency} {formatted}"
+
+
+def _truncate(s: str, limit: int = 4096) -> str:
+    return truncate_text(s, limit)
+
+
+# ── Renderer ───────────────────────────────────────────────────────────────
+
+
+def _render_product_card(p: dict) -> SentMessage:
+    """Render a ProductCard: image with caption + reply buttons."""
+    name = p.get("name", "")
+    price = p.get("price", {})
+    price_display = price.get("display", format_price(price.get("amount", 0), price.get("currency", "NGN")))
+    image_url = p.get("image_url")
+    caption = f"{name}\n{price_display}"
+    return SentMessage(
+        to="",
+        kind="image",
+        body="",
+        image_url=image_url,
+        caption=caption,
+    )
+
+
+def _render_product_detail(p: dict) -> SentMessage:
+    """Render a ProductDetail: same as ProductCard but with more detail."""
+    return _render_product_card(p)
+
+
+def _render_product_grid(products: list[dict], show_more: bool = False) -> SentMessage:
+    """Render a ProductGrid list message (max 10 rows)."""
+    rows: list[ListRow] = []
+    for p in products[:MAX_LIST_ROWS]:
+        name = p.get("name", "")
+        price = p.get("price", {})
+        price_display = price.get("display", format_price(price.get("amount", 0), price.get("currency", "NGN")))
+        rows.append(
+            ListRow(
+                id=p.get("id", ""),
+                title=name[:MAX_ROW_TITLE],
+                description=f"{price_display}"[:MAX_ROW_DESCRIPTION],
+            )
+        )
+    if len(products) > MAX_LIST_ROWS:
+        show_text = "Show more" if show_more else "See more"
+        rows.append(ListRow(id="show_more", title=show_text, description=""))
+    body = "Products available:"
+    return SentMessage(
+        to="",
+        kind="list",
+        body=body,
+        sections=[ListSection(title="Products", rows=rows)],
+    )
+
+
+def _render_cart_summary(cart_items: list[dict]) -> SentMessage:
+    """Render CartSummary: short text summary + buttons."""
+    if not cart_items:
+        return SentMessage(to="", kind="text", body="Your cart is empty.")
+    lines: list[str] = []
+    total_minor = 0
+    currency = "NGN"
+    for item in cart_items:
+        name = item.get("product_name", "")
+        price_minor = item.get("unit_price", {}).get("amount", 0) or 0
+        qty = item.get("quantity", 1)
+        total_minor += price_minor * qty
+        currency = item.get("unit_price", {}).get("currency", currency)
+        lines.append(f"{name} × {qty} – {format_price(price_minor, currency)}")
+    total_display = format_price(total_minor, currency)
+    body = "\n".join(lines) + f"\nTotal: {total_display}"
+    # Buttons: Checkout / Keep shopping / Remove item (simplified)
+    buttons = [
+        Button(id="checkout", title="Checkout"),
+        Button(id="keep", title="Keep shopping"),
+    ]
+    return SentMessage(
+        to="",
+        kind="buttons",
+        body=body,
+        buttons=buttons,
+    )
+
+
+def _render_payment_selection(providers: list[dict]) -> SentMessage:
+    """Render PaymentSelection: buttons for available methods."""
+    buttons: list[Button] = []
+    for p in providers:
+        key = p.get("key", "")
+        name = p.get("label", key)
+        if key == "pay_on_delivery":
+            btn_title = "Pay on Delivery"
+        else:
+            btn_title = f"Pay with {name}"
+        buttons.append(Button(id=key, title=btn_title))
+    body = "Choose a payment method:"
+    return SentMessage(to="", kind="buttons", body=body, buttons=buttons)
+
+
+def _render_confirmation_dialog(title: str, message: str) -> SentMessage:
+    """Render ConfirmationDialog: plain summary + Yes/No."""
+    buttons = [
+        Button(id="yes", title="Yes"),
+        Button(id="no", title="No"),
+    ]
+    return SentMessage(to="", kind="buttons", body=f"{title}: {message}", buttons=buttons)
+
+
+def _render_external_store_results(results: list[dict]) -> SentMessage:
+    """Render ExternalStoreResults: up to 3 results + outside-Markto disclosure."""
+    rows: list[ListRow] = []
+    for r in results[:3]:
+        store = r.get("store_name", "")
+        title = r.get("product_title", "")
+        price = r.get("price_text")
+        price_str = f" – {price}" if price else ""
+        rows.append(
+            ListRow(
+                id=r.get("short_code", ""),
+                title=f"{store}: {title}"[:MAX_ROW_TITLE],
+                description=price_str[:MAX_ROW_DESCRIPTION],
+            )
+        )
+    disclaimer = "These sellers are outside Markto. Markto's payment protection does not apply. Check prices and availability on the seller's site."
+    body = "External results:"
+    if not rows:
+        body = "No external results found."
+    else:
+        body = "\n".join(f"{i+1}. {r.get('title', '')}" for i, r in enumerate(rows)) + f"\n{disclaimer}"
+    buttons = [
+        Button(id="show_more", title="Show more"),
+        Button(id="search_again", title="Search again"),
+    ]
+    return SentMessage(to="", kind="text", body=body)
+
+
+# ── Main render function ──────────────────────────────────────────────────
+
+def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
+    """Entry point: convert a directive component + props into a SentMessage.
+
+    Unknown components fall back to the accompanying text if present, or a
+    generic calm sentence.
+    """
+    # Extract common props
+    text = props.get("text", "")
+    items = props.get("items", [])
+    product = props.get("product")
+    product_id = props.get("product_id")
+    product_name = props.get("product_name")
+    price = props.get("price")
+    provider = props.get("providers")
+    title = props.get("title", "")
+    message = props.get("message", "")
+    confirmation_type = props.get("confirmation_type")
+    url = props.get("url")
+    show_more = props.get("show_more", False)
+
+    if component == "ProductGrid":
+        return _render_product_grid(items or [], show_more=show_more)
+    if component in ("ProductCard", "ProductDetail"):
+        if product:
+            return _render_product_card(product)
+        if product_id:
+            # Fallback: show nothing; the model should not render bare IDs.
+            return SentMessage(to="", kind="text", body="Product detail unavailable.")
+        return SentMessage(to="", kind="text", body="Product unavailable.")
+    if component == "CartSummary":
+        return _render_cart_summary(items or [])
+    if component == "PaymentSelection":
+        return _render_payment_selection(providers or [])
+    if component == "ConfirmationDialog":
+        return _render_confirmation_dialog(title or "Confirm", message or "")
+    if component == "PaymentCapturePanel":
+        url = url or ""
+        return SentMessage(to="", kind="text", body=f"Pay now: {url}" if url else "Payment pending.")
+    if component in ("OrderList", "OrderDetail", "OrderSuccess", "OrderConfirmation", "FulfillmentTracker"):
+        # Short plain text summary
+        order_number = props.get("order_number", "")
+        status = props.get("status", "")
+        total = props.get("total", "")
+        body_parts: list[str] = []
+        if order_number:
+            body_parts.append(f"Order {order_number}")
+        if status:
+            body_parts.append(f"Status: {status}")
+        if total:
+            body_parts.append(f"Total: {total}")
+        body = " ".join(body_parts) or "Order update."
+        return SentMessage(to="", kind="text", body=body)
+    if component == "MerchantBalanceCard":
+        return SentMessage(to="", kind="text", body="Balance summary available on the web.")
+    if component == "LedgerTable":
+        return SentMessage(to="", kind="text", body="Ledger entries available on the web.")
+    if component == "ShareLink":
+        return SentMessage(to="", kind="text", body=url or "Share link unavailable.")
+    if component == "ExternalStoreResults":
+        return _render_external_store_results(items or [])
+    if component == "SignInPrompt":
+        return SentMessage(to="", kind="text", body="Sign in to continue.")
+    if component == "ErrorMessage":
+        return SentMessage(to="", kind="text", body=text or "Something went wrong.")
+    # Unknown directive: fallback to accompanying text
+    return SentMessage(to="", kind="text", body=text or "I didn't understand that directive.")
+
+
+# ── Convenience ────────────────────────────────────────────────────────────
+
+def format_price(minor_units: int, currency: str = "NGN") -> str:
+    """Public helper — same logic as _format_price but standalone."""
+    if minor_units <= 0:
+        return f"{currency} 0"
+    amount = minor_units / 100
+    if amount == int(amount):
+        return f"{currency} {int(amount):,}"
+    return f"{currency} {amount:,.2f}"
+
+
+# ── WhatsApp send helpers ─────────────────────────────────────────────────
+
+async def send_via_port(port: MetaWhatsAppClient, to: str, msg: SentMessage) -> None:
+    """Dispatch a SentMessage through the Meta port, filling the `to` field."""
+    m = SentMessage(to=to, kind=msg.kind, body=msg.body, buttons=msg.buttons, sections=msg.sections, url=msg.url, image_url=msg.image_url, caption=msg.caption)
+    if m.kind == "text":
+        await port.send_text(to=to, body=m.body)
+    elif m.kind == "buttons":
+        await port.send_buttons(to=to, body=m.body, buttons=m.buttons)
+    elif m.kind == "list":
+        await port.send_list(to=to, body=m.body, button_text="Menu", sections=m.sections)
+    elif m.kind == "image":
+        await port.send_image(to=to, image_url=m.image_url, caption=m.caption)
+    elif m.kind == "link":
+        await port.send_link_button(to=to, body=m.body, url=m.url or "", title=m.caption or "")
+
+
+# ── Renderer class ────────────────────────────────────────────────────────
+
+class WhatsAppRenderer:
+    """Keeps state (port, config) and renders directives through the port."""
+
+    def __init__(self, port: MetaWhatsAppClient, config: dict) -> None:
+        self.port = port
+        self.config = config
+
+    async def render_and_send(self, component: str, props: dict[str, Any], to: str) -> None:
+        msg = render_directive(component, props)
+        await send_via_port(self.port, to, msg)

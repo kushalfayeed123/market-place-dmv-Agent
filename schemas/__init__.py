@@ -10,6 +10,7 @@ from .cart import CartView, CartLineItemView
 from .orders import OrderSummaryView, OrderDetailView, CheckoutView
 from .payments import PaymentView, RefundView
 from .ledger import BalanceView, LedgerEntryView
+from .external_referrals import ExternalStoreResults, ExternalStoreResultItem
 from .components import UIDirective, ComponentName
 
 __all__ = [
@@ -26,6 +27,8 @@ __all__ = [
     "RefundView",
     "BalanceView",
     "LedgerEntryView",
+    "ExternalStoreResults",
+    "ExternalStoreResultItem",
     "UIDirective",
     "ComponentName",
 ]

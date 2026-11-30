@@ -449,6 +449,21 @@ REQUEST_PAYOUT = ToolMeta(
     description="Request a payout. HIGH risk — financial. Requires confirmation + MFA step-up.",
 )
 
+# ── External store search (M3b) ────────────────────────────────────────────
+SEARCH_EXTERNAL_STORES = ToolMeta(
+    name="search_external_stores",
+    method="VECTOR",  # not a backend call — goes through SearchPort
+    path="",
+    risk_tier=RiskTier.READ_ONLY,
+    requires_confirmation=False,
+    visible_to=ROLES | frozenset({"anonymous"}),
+    description=(
+        "Search the web for stores selling a product when the Markto catalogue has no match. "
+        "Read-only. `location` is REQUIRED and must come from the user's own words or an agreed "
+        "saved value — never guess it. Returns up to `limit` external results with tracked links."
+    ),
+)
+
 
 
 # ── Registry ─────────────────────────────────────────────────────────────
@@ -492,6 +507,7 @@ ALL_TOOLS: tuple[ToolMeta, ...] = (
     UPDATE_INVENTORY,
     REVIEW_KYC,
     REQUEST_PAYOUT,
+    SEARCH_EXTERNAL_STORES,
 )
 
 BY_NAME: dict[str, ToolMeta] = {t.name: t for t in ALL_TOOLS}

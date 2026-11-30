@@ -10,6 +10,7 @@ from .merchants import register_merchants_tools
 from .admin import register_admin_tools
 from .fulfillment import register_fulfillment_tools
 from .links import register_links_tools
+from .external_search import register_external_search_tools
 
 __all__ = [
     "register_catalog_tools",
@@ -22,4 +23,5 @@ __all__ = [
     "register_admin_tools",
     "register_fulfillment_tools",
     "register_links_tools",
+    "register_external_search_tools",
 ]

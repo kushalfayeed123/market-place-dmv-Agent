@@ -1,0 +1,230 @@
+"""M1: WhatsApp webhook handshake, signature verification, dedupe, echo mode.
+
+No live Meta/model/Redis calls: fakeredis + FakeWhatsAppClient + a stub agent.
+"""
+import hashlib
+import hmac
+import json
+
+import fakeredis.aioredis as fakeredis
+import httpx
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport
+
+from gateway.session import Session, SessionStore
+from gateway.whatsapp.adapter import WhatsAppAdapter, _dedupe_key
+from gateway.whatsapp.port import FakeWhatsAppClient
+
+SECRET = "test_app_secret"
+VERIFY = "test_verify_token"
+
+
+class StubAgent:
+    """Minimal agent: run_turn yields one text event echoing the input."""
+
+    async def run_turn(self, session, user_message, confirmed_token=None):
+        yield {"type": "text", "content": f"agent says: {user_message}"}
+
+
+def make_config(**over):
+    cfg = {
+        "wa_verify_token": VERIFY,
+        "wa_app_secret": SECRET,
+        "wa_phone_number_id": "111",
+        "wa_access_token": "token",
+        "wa_graph_version": "v21.0",
+        "whatsapp_enabled": True,
+        "whatsapp_echo_mode": False,
+        "internal_service_key": "svc",
+        "public_redirect_base_url": "https://api.example",
+        "backend_api_url": "http://backend.invalid",  # unreachable in tests
+        "backend_api_prefix": "/api/v1",
+    }
+    cfg.update(over)
+    return cfg
+
+
+class FakeBackend:
+    """Stand-in for BackendClient; records calls, returns canned responses."""
+
+    def __init__(self, lookup_found=False):
+        self.calls = []
+        self.lookup_found = lookup_found
+
+    async def call(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs))
+        if "identity/lookup" in path:
+            if self.lookup_found:
+                return {"found": True, "user_id": "u1", "role": "buyer", "opted_out": False}
+            return {"found": False}
+        if "session-token" in path:
+            return {"access_token": "tok-123", "expires_in": 900, "user_id": "u1", "role": "buyer"}
+        return {}
+
+
+def make_app(config, redis_client, port, backend=None):
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    adapter = WhatsAppAdapter(
+        config=config,
+        redis_client=redis_client,
+        sessions=sessions,
+        agent=StubAgent(),
+        port=port,
+        backend_client=backend or FakeBackend(),
+    )
+    app = FastAPI()
+    app.include_router(
+        WhatsAppAdapter.build_router(
+            config=config,
+            redis_client=redis_client,
+            sessions=sessions,
+            agent=adapter.agent,
+            backend_client=adapter.backend_client,
+            port=port,
+        )
+    )
+    return app
+
+
+def msg_payload(msg_id="wamid.1", wa_id="2348000000000", body="hello"):
+    return {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "from": wa_id,
+                                    "id": msg_id,
+                                    "type": "text",
+                                    "text": {"body": body},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+
+def sign(body: dict, secret=SECRET) -> str:
+    raw = json.dumps(body).encode()
+    return "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_get_handshake_ok_and_forbidden():
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    app = make_app(make_config(), redis_client, port)
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        ok = await c.get(
+            "/webhooks/whatsapp",
+            params={"hub.mode": "subscribe", "hub.verify_token": VERIFY, "hub.challenge": "chal-123"},
+        )
+        assert ok.status_code == 200 and ok.text == "chal-123"
+        bad = await c.get(
+            "/webhooks/whatsapp",
+            params={"hub.mode": "subscribe", "hub.verify_token": "nope", "hub.challenge": "x"},
+        )
+        assert bad.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_post_bad_signature_401():
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    app = make_app(make_config(), redis_client, port)
+    body = msg_payload()
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post(
+            "/webhooks/whatsapp",
+            content=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=bad"},
+        )
+        assert resp.status_code == 401
+        assert port.sent == []  # nothing sent
+
+
+@pytest.mark.asyncio
+async def test_post_valid_signature_echo_mode_sends_one_reply():
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    app = make_app(make_config(whatsapp_echo_mode=True), redis_client, port)
+    body = msg_payload(msg_id="m1")
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post(
+            "/webhooks/whatsapp",
+            content=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)},
+        )
+        assert resp.status_code == 200
+    assert len(port.sent) == 1
+    assert port.sent[0].kind == "text"
+    assert port.sent[0].body == "Echo: hello"
+    assert port.sent[0].to == "2348000000000"
+
+
+@pytest.mark.asyncio
+async def test_replayed_message_produces_one_reply():
+    """Same message id twice → dedupe → exactly one reply."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    app = make_app(make_config(whatsapp_echo_mode=True), redis_client, port)
+    body = msg_payload(msg_id="dup1")
+    headers = {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        r1 = await c.post("/webhooks/whatsapp", content=json.dumps(body).encode(), headers=headers)
+        r2 = await c.post("/webhooks/whatsapp", content=json.dumps(body).encode(), headers=headers)
+        assert r1.status_code == 200 and r2.status_code == 200
+    assert len(port.sent) == 1  # second was deduped
+    assert await redis_client.exists(_dedupe_key("dup1"))
+
+
+@pytest.mark.asyncio
+async def test_agent_turn_text_sent_when_known_identity():
+    """A wa_id that the backend resolves to a user skips onboarding and runs
+    the agent turn directly."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    backend = FakeBackend(lookup_found=True)
+    app = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, backend=backend)
+    body = msg_payload(msg_id="m2", body="hi there")
+    headers = {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post("/webhooks/whatsapp", content=json.dumps(body).encode(), headers=headers)
+        assert resp.status_code == 200
+    assert len(port.sent) == 1
+    assert port.sent[0].body == "agent says: hi there"
+
+
+@pytest.mark.asyncio
+async def test_unknown_identity_starts_onboarding():
+    """Unknown wa_id -> onboarding state machine asks for role, no agent turn."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    backend = FakeBackend(lookup_found=False)
+    app = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, backend=backend)
+    body = msg_payload(msg_id="m3", body="hello")
+    headers = {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post("/webhooks/whatsapp", content=json.dumps(body).encode(), headers=headers)
+        assert resp.status_code == 200
+    assert len(port.sent) == 1
+    assert "buyer or a merchant" in port.sent[0].body
+
+
+@pytest.mark.asyncio
+async def test_malformed_payload_acks_200():
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    app = make_app(make_config(), redis_client, port)
+    body = {"entry": []}
+    headers = {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post("/webhooks/whatsapp", content=json.dumps(body).encode(), headers=headers)
+        assert resp.status_code == 200
+    assert port.sent == []

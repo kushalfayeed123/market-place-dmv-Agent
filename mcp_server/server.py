@@ -53,6 +53,7 @@ from .tools import (
     register_admin_tools,
     register_cart_tools,
     register_catalog_tools,
+    register_external_search_tools,
     register_fulfillment_tools,
     register_knowledge_tools,
     register_ledger_tools,
@@ -160,6 +161,7 @@ def create_server(
     register_admin_tools(server, backend_client, gate, bridge)
     register_fulfillment_tools(server, backend_client, bridge)
     register_links_tools(server, backend_client, bridge)
+    register_external_search_tools(server, backend_client, gate, bridge)
 
     # Knowledge/RAG tools need Redis; register only when available.
     # The KnowledgeService (with hybrid vector + lexical + fuzzy scoring) is

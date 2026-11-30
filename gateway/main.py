@@ -14,7 +14,7 @@ from typing import Any
 
 import redis.asyncio as redis
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request as FastAPIRequest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -75,6 +75,26 @@ def _load_config() -> dict:
         "turn_timeout": float(os.getenv("AGENT_TURN_TIMEOUT", "100")),
         "heartbeat": float(os.getenv("AGENT_HEARTBEAT", "15")),
         "kb_sync_enabled": os.getenv("KB_SYNC_ENABLED", "1") == "1",
+        # WhatsApp channel (Meta Cloud API) — see gateway/whatsapp/
+        "whatsapp_enabled": os.getenv("WHATSAPP_ENABLED", "0") in ("1", "true", "TRUE", "yes"),
+        "whatsapp_echo_mode": os.getenv("WHATSAPP_ECHO_MODE", "0") in ("1", "true", "TRUE", "yes"),
+        "wa_provider": os.getenv("WA_PROVIDER", "meta"),
+        "wa_verify_token": os.getenv("WA_VERIFY_TOKEN", ""),
+        "wa_app_secret": os.getenv("WA_APP_SECRET", ""),
+        "wa_phone_number_id": os.getenv("WA_PHONE_NUMBER_ID", ""),
+        "wa_access_token": os.getenv("WA_ACCESS_TOKEN", ""),
+        "wa_graph_version": os.getenv("WA_GRAPH_VERSION", "v21.0"),
+        "wa_max_audio_seconds": int(os.getenv("WA_MAX_AUDIO_SECONDS", "60")),
+        "wa_rate_limit_per_min": int(os.getenv("WA_RATE_LIMIT_PER_MIN", "20")),
+        "internal_service_key": os.getenv("INTERNAL_SERVICE_KEY", ""),
+        "public_redirect_base_url": os.getenv("PUBLIC_REDIRECT_BASE_URL", ""),
+        "stt_provider": os.getenv("STT_PROVIDER", ""),
+        "stt_api_key": os.getenv("STT_API_KEY", ""),
+        "external_search_enabled": os.getenv("EXTERNAL_SEARCH_ENABLED", "0") in ("1", "true", "TRUE", "yes"),
+        "search_provider": os.getenv("SEARCH_PROVIDER", "serper"),
+        "search_api_key": os.getenv("SEARCH_API_KEY", ""),
+        "search_max_results": int(os.getenv("SEARCH_MAX_RESULTS", "5")),
+        "search_daily_limit_per_user": int(os.getenv("SEARCH_DAILY_LIMIT_PER_USER", "20")),
     }
 
 
@@ -84,6 +104,21 @@ def _is_production() -> bool:
 
 def validate_config(config: dict) -> None:
     """Fail loudly at startup instead of silently searching an unreachable localhost."""
+    # WhatsApp validation applies in every environment: enabling the channel
+    # without its secrets would silently drop or leak messages.
+    if config.get("whatsapp_enabled"):
+        wa_problems = []
+        for key in ("wa_verify_token", "wa_app_secret", "wa_phone_number_id", "wa_access_token"):
+            if not config.get(key):
+                wa_problems.append(f"{key.upper()} is required when WHATSAPP_ENABLED=1")
+        if config.get("wa_provider") != "meta":
+            wa_problems.append(f"WA_PROVIDER={config.get('wa_provider')!r} is not supported (only 'meta')")
+        if not config.get("internal_service_key"):
+            wa_problems.append("INTERNAL_SERVICE_KEY is required when WHATSAPP_ENABLED=1 (backend /internal/* guard)")
+        if not config.get("public_redirect_base_url"):
+            wa_problems.append("PUBLIC_REDIRECT_BASE_URL is required when WHATSAPP_ENABLED=1 (tracked /r/{code} links)")
+        if wa_problems:
+            raise RuntimeError("Invalid WhatsApp configuration: " + "; ".join(wa_problems))
     if not _is_production():
         return
     problems = []
@@ -265,6 +300,35 @@ async def lifespan(app: FastAPI):
     app.state.kb_status = {"runs": 0, "last_sync_at": None, "last_error": None}
     app.state.model_health = {"status": "pending", "models": []}
     app.state.selftest = {"status": "pending"}
+
+    # Build the WhatsApp adapter now that Redis + factories are available.
+    # Done here (not in create_app) because app.state.redis only exists after
+    # this point. When WHATSAPP_ENABLED=0 nothing is built and web/agent
+    # flows are completely unaffected.
+    if config.get("whatsapp_enabled"):
+        from .whatsapp.adapter import WhatsAppAdapter
+        from .whatsapp.meta import MetaWhatsAppClient
+
+        wa_port = MetaWhatsAppClient(
+            phone_number_id=config["wa_phone_number_id"],
+            access_token=config["wa_access_token"],
+            graph_version=config["wa_graph_version"],
+        )
+        app.state.whatsapp_port = wa_port
+        from .session import SessionStore
+
+        app.state.whatsapp_adapter = WhatsAppAdapter(
+            config=config,
+            redis_client=app.state.redis,
+            sessions=SessionStore(redis_client=app.state.redis, namespace=config["agent_namespace"]),
+            agent=None,  # resolved lazily via _agent_factory on first use
+            port=wa_port,
+            backend_client=None,  # resolved lazily via _backend_factory
+        )
+        # Wire lazy factories so the adapter always sees the live instances.
+        app.state.whatsapp_adapter._agent_factory = lambda: app.state.agent
+        app.state.whatsapp_adapter._backend_factory = lambda: app.state.backend_client
+        logger.info("WhatsApp adapter initialised (provider=%s, echo=%s)", config["wa_provider"], config["whatsapp_echo_mode"])
 
     tasks = [
         asyncio.create_task(_connect_redis(app)),
@@ -582,6 +646,40 @@ def create_app() -> FastAPI:
                 await asyncio.sleep(0.5)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    # ---------------------------------------------------------------- whatsapp channel
+    # In-process adapter (shares Redis, sessions, agent, backend client).
+    # Registered only when WHATSAPP_ENABLED=1; the kill switch leaves web/agent
+    # flows completely unaffected.
+    #
+    # IMPORTANT: app.state.redis / agent / etc. are only set during lifespan
+    # startup, so the adapter itself is built there (see lifespan). Here we
+    # only register thin route handlers that resolve the adapter lazily at
+    # request time.
+    if config.get("whatsapp_enabled"):
+        from fastapi import APIRouter
+
+        wa_router = APIRouter(tags=["whatsapp"])
+
+        @wa_router.api_route("/webhooks/whatsapp", methods=["GET"], include_in_schema=False)
+        async def wa_get_verify(request: FastAPIRequest):
+            adapter = getattr(app.state, "whatsapp_adapter", None)
+            if adapter is None:
+                raise HTTPException(503, "WhatsApp channel not initialised")
+            return await adapter.handle_get_verify(request)
+
+        @wa_router.api_route("/webhooks/whatsapp", methods=["POST"], include_in_schema=False)
+        async def wa_post_payload(request: FastAPIRequest):
+            adapter = getattr(app.state, "whatsapp_adapter", None)
+            if adapter is None:
+                raise HTTPException(503, "WhatsApp channel not initialised")
+            raw_body = await request.body()
+            payload = await request.json()
+            sig = request.headers.get("X-Hub-Signature-256")
+            return await adapter.handle_post_payload(payload, raw_body, sig)
+
+        app.include_router(wa_router)
+        logger.info("WhatsApp channel routes registered (provider=%s, echo=%s) — adapter built at startup", config["wa_provider"], config["whatsapp_echo_mode"])
 
     return app
 
