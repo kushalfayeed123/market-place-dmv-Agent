@@ -84,8 +84,19 @@ def _render_product_grid(products: list[dict], show_more: bool = False) -> SentM
             price.get("currency") or meta.get("currency") or "NGN",
         )
         row_id = str(p.get("id") or p.get("doc_id") or meta.get("product_id") or f"item-{i}")
+    for i, p in enumerate(products[:MAX_LIST_ROWS]):
+        name = p.get("name") or p.get("title") or f"Product {i + 1}"
+        price = p.get("price") if isinstance(p.get("price"), dict) else {}
+        meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+        price_display = price.get("display") or format_price(
+            price.get("amount") or meta.get("price_amount") or 0,
+            price.get("currency") or meta.get("currency") or "NGN",
+        )
+        row_id = str(p.get("id") or p.get("doc_id") or meta.get("product_id") or f"item-{i}")
         rows.append(
             ListRow(
+                id=row_id,
+                title=str(name)[:MAX_ROW_TITLE] or f"Product {i + 1}",
                 id=row_id,
                 title=str(name)[:MAX_ROW_TITLE] or f"Product {i + 1}",
                 description=f"{price_display}"[:MAX_ROW_DESCRIPTION],

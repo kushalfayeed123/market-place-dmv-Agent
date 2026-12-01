@@ -12,6 +12,7 @@ from typing import Any
 
 from gateway.money import format_money, llm_view
 from gateway.search_pipeline import search_catalog, tokenize
+from gateway.search_pipeline import search_catalog, tokenize
 from gateway.tokens import normalize_token
 
 from gateway.debug import DebugTracer
@@ -458,7 +459,20 @@ class Agent:
                                 for i, (tn, txt, res, deferred) in enumerate(turn_summary_buffer):
                                     if _is_miss_text(txt):
                                         turn_summary_buffer[i] = (tn, "", res, deferred)
+                            # If the external search DID return results, suppress any
+                            # "couldn't find / no results" miss text emitted earlier in
+                            # this same turn — never contradict a tool result.
+                            ext_items = (ext_result.get("data") or {}).get("items") or []
+                            if ext_items:
+                                tool_parts[:] = [
+                                    t for t in tool_parts
+                                    if not _is_miss_text(t)
+                                ]
+                                for i, (tn, txt, res, deferred) in enumerate(turn_summary_buffer):
+                                    if _is_miss_text(txt):
+                                        turn_summary_buffer[i] = (tn, "", res, deferred)
                             ts = _result_to_text("search_external_stores", ext_result)
+                            if ts and not (ext_items and _is_miss_text(ts)):
                             if ts and not (ext_items and _is_miss_text(ts)):
                                 yield {"type": "text", "content": ts, "origin": "tool"}
                             continue
@@ -1203,6 +1217,48 @@ class Agent:
 
         return cards if cards else None
 
+    # ------------------------------------------------------------------
+    # Hydrate KB product documents into real product cards via the live catalog.
+    # ------------------------------------------------------------------
+    async def _hydrate_product_docs(self, product_hits: list[dict[str, Any]],
+                                    session: Session, limit: int) -> list[dict[str, Any]] | None:
+        """Fetch each KB product doc's product_id from the live catalog and
+        return a list of ProductCardView‑shaped dicts (name, price, id, etc.).
+        Returns None if every fetch fails."""
+        from mcp_server.tools.catalog import _map_product_card, _map_product_detail
+
+        seen_ids: set[str] = set()
+        cards: list[dict[str, Any]] = []
+
+        for d in product_hits[:limit]:
+            meta = d.get("metadata") or {}
+            pid = meta.get("product_id")
+            if not pid:
+                continue
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+
+            try:
+                body = await self._client.call(
+                    "GET", "/catalog/products/{product_id}",
+                    token=None,
+                    path_params={"product_id": pid},
+                    correlation_id=session.session_id,
+                )
+                detail = _map_product_detail(body).model_dump()
+                card = _map_product_card(detail).model_dump()
+                # Preserve the KB relevance score in a lightweight prop so the
+                # model can still rank/order if it wishes.
+                card["_kb_score"] = d.get("score", 0.0)
+                cards.append(card)
+            except Exception:
+                logger.warning("hydrate product %s from KB failed", pid)
+                # continue to next pid; if we end up with zero cards we’ll fall
+                # back to the raw docs below.
+
+        return cards if cards else None
+
     async def _exec_external_search(self, args: dict[str, Any], session: Session) -> dict[str, Any]:
         """Run the external web store search via the SearchPort.
 
@@ -1761,6 +1817,23 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
 
 def _looks_like_products(items: list) -> bool:
     return bool(items) and isinstance(items[0], dict) and "price" in items[0] and "name" in items[0]
+
+
+_MISS_PHRASES = (
+    "couldn't find any results",
+    "no results",
+    "couldn't find",
+    "nothing on markto",
+    "no products found",
+    "no external results",
+)
+
+
+def _is_miss_text(text: str) -> bool:
+    """True if a tool-summary text claims an absence of results (used to suppress
+    a miss line when a later sibling search in the SAME turn actually found hits)."""
+    t = (text or "").lower()
+    return any(p in t for p in _MISS_PHRASES)
 
 
 _MISS_PHRASES = (
