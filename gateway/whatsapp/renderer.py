@@ -47,7 +47,6 @@ def _truncate(s: str, limit: int = 4096) -> str:
 
 # ── Renderer ───────────────────────────────────────────────────────────────
 
-
 def _render_product_card(p: dict) -> SentMessage:
     """Render a ProductCard: image with caption + reply buttons."""
     name = p.get("name", "")
@@ -72,7 +71,7 @@ def _render_product_detail(p: dict) -> SentMessage:
 def _render_product_grid(products: list[dict], show_more: bool = False) -> SentMessage:
     """Render a ProductGrid list message (max 10 rows).
 
-    Tolerates KB‑doc items (which carry ``title``/``text`` but no ``name``) and
+    Tolerates KB-doc items (which carry ``title``/``text`` but no ``name``) and
     missing prices so a list is never rejected by Meta for an empty row title.
     """
     rows: list[ListRow] = []
@@ -95,7 +94,18 @@ def _render_product_grid(products: list[dict], show_more: bool = False) -> SentM
     if len(products) > MAX_LIST_ROWS:
         show_text = "Show more" if show_more else "See more"
         rows.append(ListRow(id="show_more", title=show_text, description=""))
-    body = "Products available:"
+    total = len(products)
+    body = f"{total} product{'s' if total != 1 else ''} available:"
+    if not rows:
+        # Nothing renderable as a row (e.g. all KB docs without names) — fall
+        # back to plain text so the user still sees the actual products.
+        lines = []
+        for i, p in enumerate(products[:MAX_LIST_ROWS]):
+            nm = p.get("name") or p.get("title") or p.get("text", "")[:40] or f"Product {i + 1}"
+            pr = p.get("price") if isinstance(p.get("price"), dict) else {}
+            pd = pr.get("display") or ""
+            lines.append(f"{i + 1}. {nm}" + (f" — {pd}" if pd else ""))
+        return SentMessage(to="", kind="text", body=truncate_text("\n".join(lines) or "Products available:"))
     return SentMessage(
         to="",
         kind="list",
@@ -117,7 +127,7 @@ def _render_cart_summary(cart_items: list[dict]) -> SentMessage:
         qty = item.get("quantity", 1)
         total_minor += price_minor * qty
         currency = item.get("unit_price", {}).get("currency", currency)
-        lines.append(f"{name} × {qty} – {format_price(price_minor, currency)}")
+        lines.append(f"{name} x {qty} – {format_price(price_minor, currency)}")
     total_display = format_price(total_minor, currency)
     body = "\n".join(lines) + f"\nTotal: {total_display}"
     # Buttons: Checkout / Keep shopping / Remove item (simplified)
@@ -177,7 +187,7 @@ def _render_external_store_results(results: list[dict]) -> SentMessage:
     if not rows:
         body = "No external results found."
     else:
-        body = "\n".join(f"{i+1}. {r.get('title', '')}" for i, r in enumerate(rows)) + f"\n{disclaimer}"
+        body = "\n".join(f"{i + 1}. {r.get('title', '')}" for i, r in enumerate(rows)) + f"\n{disclaimer}"
     buttons = [
         Button(id="show_more", title="Show more"),
         Button(id="search_again", title="Search again"),
@@ -255,8 +265,6 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     return SentMessage(to="", kind="text", body=text or "I didn't understand that directive.")
 
 
-# ── Convenience ────────────────────────────────────────────────────────────
-
 def format_price(minor_units: int, currency: str = "NGN") -> str:
     """Public helper — same logic as _format_price but standalone."""
     if minor_units <= 0:
@@ -289,7 +297,7 @@ async def send_via_port(port: MetaWhatsAppClient, to: str, msg: SentMessage) -> 
 class WhatsAppRenderer:
     """Keeps state (port, config) and renders directives through the port."""
 
-    def __init__(self, port: MetaWhatsAppClient, config: dict) -> None:
+    def __init__(self, port: Any, config: dict) -> None:
         self.port = port
         self.config = config
 

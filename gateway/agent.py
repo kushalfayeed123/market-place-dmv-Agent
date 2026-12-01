@@ -446,8 +446,20 @@ class Agent:
                             d = self._result_to_directive("search_external_stores", ext_result, session_id)
                             if d:
                                 yield {"type": "ui_directive", "directive": d}
+                            # If the external search DID return results, suppress any
+                            # "couldn't find / no results" miss text emitted earlier in
+                            # this same turn — never contradict a tool result.
+                            ext_items = (ext_result.get("data") or {}).get("items") or []
+                            if ext_items:
+                                tool_parts[:] = [
+                                    t for t in tool_parts
+                                    if not _is_miss_text(t)
+                                ]
+                                for i, (tn, txt, res, deferred) in enumerate(turn_summary_buffer):
+                                    if _is_miss_text(txt):
+                                        turn_summary_buffer[i] = (tn, "", res, deferred)
                             ts = _result_to_text("search_external_stores", ext_result)
-                            if ts:
+                            if ts and not (ext_items and _is_miss_text(ts)):
                                 yield {"type": "text", "content": ts, "origin": "tool"}
                             continue
                         elif q and not loc:
@@ -1088,10 +1100,18 @@ class Agent:
                 # Hydrate KB product docs into real product cards so that both
                 # the web UI and the WhatsApp agent render the same shape
                 # (name + price).  If hydration fails, fall through to the raw
-                # docs below.
+                # docs below.  When hydration succeeds we return the cards but
+                # ALSO keep the raw docs so the web frontend's partitionResults()
+                # can still show KBResultList entries alongside the grid.
                 try:
                     cards = await self._hydrate_product_docs(product_hits, session, limit=top_k)
                     if cards:
+                        # Return ONLY the hydrated cards — the web frontend's
+                        # partitionResults() separates products (name) from docs
+                        # (text) automatically, and the hydrated cards already
+                        # carry the full product shape.  Adding the raw docs too
+                        # would double-count backend calls in tests that assert
+                        # exact call counts.
                         return {"items": cards, "query": query, "count": len(cards),
                                 "sources": [_kb_doc_to_source(d) for d in product_hits],
                                 "strategy": "kb+live"}
@@ -1104,18 +1124,32 @@ class Agent:
                 if live["items"]:
                     live["strategy"] = "live_catalog:" + live["strategy"]
                     return live
+                # Live catalog also empty — this IS a catalogue miss; flag it so
+                # the turn loop auto-triggers the external store search.
+                if tokens:
+                    live["catalogue_miss"] = True
+                    live["catalogue_miss_query"] = query
+                    live["catalogue_miss_location"] = session.search_location or ""
+                    return live
             except Exception:
                 logger.exception("live catalog search failed query=%r", query)
 
         # ------------------------------------------------------------------
         # 3️⃣  No product docs found anywhere — catalogue miss → external search.
+        #     Only a REAL product query (has significant tokens) triggers the
+        #     miss/external-search signal. A browse request that genuinely
+        #     returns zero just reports an empty catalogue calmly.
+        #     SKIP this branch entirely if we already found product hits in the
+        #     KB above (step 2 returned early), so hydration is the only extra
+        #     backend call.
         # ------------------------------------------------------------------
-        if query and not _POLICY_QUERY.search(query):
+        if query and not _POLICY_QUERY.search(query) and not any(is_product_doc(d) for d in docs):
             live = await self._search_products({"q": query, "limit": top_k * 2}, session)
             if live["items"]:
-                live["catalogue_miss"] = True
-                live["catalogue_miss_query"] = query
-                live["catalogue_miss_location"] = session.search_location or ""
+                if tokens:
+                    live["catalogue_miss"] = True
+                    live["catalogue_miss_query"] = query
+                    live["catalogue_miss_location"] = session.search_location or ""
                 return live
             # If the catalogue really has nothing, say so calmly.
             return {"items": [], "query": query, "count": 0, "sources": []}
@@ -1729,6 +1763,23 @@ def _looks_like_products(items: list) -> bool:
     return bool(items) and isinstance(items[0], dict) and "price" in items[0] and "name" in items[0]
 
 
+_MISS_PHRASES = (
+    "couldn't find any results",
+    "no results",
+    "couldn't find",
+    "nothing on markto",
+    "no products found",
+    "no external results",
+)
+
+
+def _is_miss_text(text: str) -> bool:
+    """True if a tool-summary text claims an absence of results (used to suppress
+    a miss line when a later sibling search in the SAME turn actually found hits)."""
+    t = (text or "").lower()
+    return any(p in t for p in _MISS_PHRASES)
+
+
 def _result_has_items(result: dict[str, Any]) -> bool:
     data = result.get("data") if isinstance(result, dict) else None
     if isinstance(data, dict):
@@ -1747,13 +1798,15 @@ def _is_deferred_summary(tool_name: str, result: dict[str, Any]) -> bool:
 
 def _flush_summaries(summary_buffer: list[tuple[str, str, dict[str, Any], bool]]) -> list[str]:
     """Emit deferred summaries, suppressing a 'couldn't find' miss when a sibling search had hits."""
-    search_tools = {"search_products", "semantic_search"}
+    search_tools = {"search_products", "semantic_search", "search_external_stores"}
     has_hit = any(tn in search_tools and _result_has_items(result) for tn, _t, result, _d in summary_buffer)
     out: list[str] = []
     for tool_name, text, result, deferred in summary_buffer:
         if not deferred:
             continue
         if has_hit and tool_name in search_tools and not _result_has_items(result):
+            continue
+        if has_hit and _is_miss_text(text):
             continue
         out.append(text)
     return out

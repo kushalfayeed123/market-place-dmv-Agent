@@ -25,7 +25,8 @@ class StubBackend:
 
     async def call(self, method, path, **kwargs):
         self.calls.append((method, path))
-        if "products/" in path and "11111111" in (kwargs.get("path_params") or {}).get("product_id", ""):
+        pp = (kwargs.get("path_params") or {}).get("product_id", "")
+        if "products/" in path and pp == PRODUCT_ID:
             return {
                 "id": PRODUCT_ID,
                 "name": "Crystal Shine Tiles Care",
@@ -44,16 +45,15 @@ class StubBackend:
                 "items": [{
                     "id": PRODUCT_ID, "name": "Crystal Shine Tiles Care",
                     "price": {"amount": 300000, "currency": "NGN", "display": "₦3,000"},
+                    "title": "Crystal Shine Tiles Care", "status": "active",
+                    "base_price_amount": 300000, "base_price_currency": "NGN",
+                    "merchant_id": "m1", "category_id": "c1",
+                    "variants": [{
+                        "id": "v1", "inventory_policy": "unlimited", "quantity_available": None,
+                        "base_price_amount": 300000, "base_price_currency": "NGN",
+                    }],
                 }],
                 "total": 1, "query": "tile cleaner",
-                # Product-card fields the real backend sends so lexical scan matches.
-                "title": "Crystal Shine Tiles Care", "status": "active",
-                "base_price_amount": 300000, "base_price_currency": "NGN",
-                "merchant_id": "m1", "category_id": "c1",
-                "variants": [{
-                    "id": "v1", "inventory_policy": "unlimited", "quantity_available": None,
-                    "base_price_amount": 300000, "base_price_currency": "NGN",
-                }],
             }
         return {"items": [], "total": 0}
 
