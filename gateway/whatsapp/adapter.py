@@ -277,33 +277,28 @@ class WhatsAppAdapter:
         # authentication (passwordless account creation) only happens
         # when they try to place an order.
         user_message = msg.get("text", {}).get("body", "") or ""
+        identity = None
         if not session.user_token and not self.config.get("whatsapp_echo_mode"):
-            identity = None
             try:
                 # Bound the lookup so a slow backend never blocks the turn.
-                identity = await asyncio.wait_for(
-                    self._lookup_identity(wa_id), timeout=4.0
-                )
+                identity = await asyncio.wait_for(self._lookup_identity(wa_id), timeout=4.0)
             except Exception:
                 identity = None
-        if identity and identity.get("found"):
-            if identity.get("opted_out"):
-                await _safe_send_text(
-                    self.port,
-                    wa_id,
-                    "You have opted out. Reply START to re-enable notifications.",
-                )
-            return Response(status_code=200)
-            try:
-                token_info = await asyncio.wait_for(
-                    self._mint_session_token(wa_id), timeout=4.0
-                )
-            except Exception:
-                token_info = None
-        if token_info:
-            session.user_token = token_info["access_token"]
-            session.user_id = token_info["user_id"]
-            session.role = token_info["role"]
+            if identity and identity.get("found"):
+                if identity.get("opted_out"):
+                    await _safe_send_text(
+                        self.port, wa_id,
+                        "You have opted out. Reply START to re-enable notifications.",
+                    )
+                    return Response(status_code=200)
+                try:
+                    token_info = await asyncio.wait_for(self._mint_session_token(wa_id), timeout=4.0)
+                except Exception:
+                    token_info = None
+                if token_info:
+                    session.user_token = token_info["access_token"]
+                    session.user_id = token_info["user_id"]
+                    session.role = token_info["role"]
         # Unknown / unreachable backend: continue anonymously. Browsing
         # the catalogue does not require auth; checkout will trigger
         # the SignInPrompt directive and onboarding starts then.
