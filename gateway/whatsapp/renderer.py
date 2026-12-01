@@ -97,8 +97,6 @@ def _render_product_grid(products: list[dict], show_more: bool = False) -> SentM
             ListRow(
                 id=row_id,
                 title=str(name)[:MAX_ROW_TITLE] or f"Product {i + 1}",
-                id=row_id,
-                title=str(name)[:MAX_ROW_TITLE] or f"Product {i + 1}",
                 description=f"{price_display}"[:MAX_ROW_DESCRIPTION],
             )
         )
@@ -219,12 +217,9 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     items = props.get("items", [])
     product = props.get("product")
     product_id = props.get("product_id")
-    product_name = props.get("product_name")
-    price = props.get("price")
     provider = props.get("providers")
     title = props.get("title", "")
     message = props.get("message", "")
-    confirmation_type = props.get("confirmation_type")
     url = props.get("url")
     show_more = props.get("show_more", False)
 
@@ -240,7 +235,7 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     if component == "CartSummary":
         return _render_cart_summary(items or [])
     if component == "PaymentSelection":
-        return _render_payment_selection(providers or [])
+        return _render_payment_selection(provider or [])
     if component == "ConfirmationDialog":
         return _render_confirmation_dialog(title or "Confirm", message or "")
     if component == "PaymentCapturePanel":
