@@ -102,6 +102,46 @@ def _fake_search_client():
 
     return FakeSearchClient()
 
+
+# City/area names that may appear in a user message. Used ONLY to capture a
+# location the user themselves typed (design rule 13) — never to infer one.
+_KNOWN_PLACES = (
+    "lagos", "abuja", "jos", "ibadan", "kano", "port harcourt", "enugu",
+    "benin city", "onitsha", "warri", "ilorin", "kaduna", "zaria", "owerri",
+    "calabar", "aba", "bauchi", "maiduguri", "yola", "sokoto", "ife",
+    "asaba", "awka", "osogbo", "akure", "ado ekiti", "minna", "lafia",
+    "makurdi", "jalingo", "gombe", "damaturu", "uyo", "plateau", "rivers",
+    "edo", "anambra", "delta", "kwara", "oyo", "imo", "cross river",
+    "abia", "bauchi state", "borno", "adamawa", "nasarawa", "benue",
+    "taraba", "gombe state", "yobe", "akwa ibom", "ekiti", "ondo", "osun",
+    "niger state", "fct", "nigeria",
+)
+
+
+def _extract_location_from_message(message: str) -> str:
+    """Return a place name found in the user's own message, or "".
+
+    Rule 13: the location may ONLY come from something the user said/shared
+    in this conversation. We scan their message for a known city/area name.
+    Never infer from phone, IP, profile, or delivery address.
+    """
+    if not message:
+        return ""
+    msg_l = message.lower()
+    # Look for "in <place>" / "from <place>" / "near <place>" patterns first
+    for pattern in (r"\bin\s+([a-z\s]+?)(?:[.,!?]|$)", r"\bfrom\s+([a-z\s]+?)(?:[.,!?]|$)", r"\bnear\s+([a-z\s]+?)(?:[.,!?]|$)"):
+        m = re.search(pattern, msg_l)
+        if m:
+            candidate = m.group(1).strip()
+            for place in _KNOWN_PLACES:
+                if candidate.startswith(place) or place in candidate:
+                    return place.title() if len(place) > 2 else place.upper()
+    # Fallback: any known place name appearing anywhere in the message
+    for place in sorted(_KNOWN_PLACES, key=len, reverse=True):
+        if len(place) > 2 and re.search(r"\b" + re.escape(place) + r"\b", msg_l):
+            return place.title()
+    return ""
+
 _MERCHANT_ROLES = {"merchant_owner", "merchant_staff", "platform_admin"}
 
 
@@ -165,6 +205,13 @@ class Agent:
 
         intent, confidence = await self._decide_intent(user_message, session)
         self._debug.log_intent(session_id, turn_id, intent, confidence)
+
+        # Capture a location the user typed in THIS message (rule 13: only from
+        # the user's own words) into the per-user search location slot. This
+        # makes "order rice in Jos" work without a separate location question.
+        extracted_loc = _extract_location_from_message(user_message)
+        if extracted_loc and not session.search_location:
+            session.search_location = extracted_loc
 
         if intent == "action" and not session.token:
             self._debug.log("auth.required", {"reason": "unauthenticated_action"}, session_id, turn_id)
@@ -295,6 +342,13 @@ class Agent:
                     if miss is not None:
                         q = miss.get("catalogue_miss_query", "")
                         loc = miss.get("catalogue_miss_location", "") or (session.search_location or "")
+                        # Capture the location from the user's original message
+                        # if it contains a city/area (rule 13: only from what the
+                        # user said, never inferred).
+                        if not loc:
+                            loc = _extract_location_from_message(user_message)
+                            if loc:
+                                session.search_location = loc
                         if q and loc:
                             # Inject the external search as the next tool call.
                             ext_call = {

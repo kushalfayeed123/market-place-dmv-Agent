@@ -1,0 +1,124 @@
+"""Onboarding state machine must consume replies deterministically so the
+user can actually reach checkout instead of the agent re-greeting them."""
+import json
+
+import fakeredis.aioredis as fakeredis
+import httpx
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport
+
+from gateway.session import SessionStore
+from gateway.whatsapp.adapter import WhatsAppAdapter
+from gateway.whatsapp.port import FakeWhatsAppClient
+from tests.whatsapp.test_webhook import FakeBackend, make_config, msg_payload, sign
+
+
+class NoTurnAgent:
+    """Agent that should NOT be called while onboarding is active."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def run_turn(self, session, user_message, confirmed_token=None):
+        self.calls += 1
+        yield {"type": "text", "content": "agent ran"}
+
+
+def make_app(config, redis_client, port, agent, backend):
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    adapter = WhatsAppAdapter(
+        config=config, redis_client=redis_client, sessions=sessions,
+        agent=agent, port=port, backend_client=backend,
+    )
+    app = FastAPI()
+    app.include_router(WhatsAppAdapter.build_router(
+        config=config, redis_client=redis_client, sessions=sessions,
+        agent=agent, backend_client=backend, port=port,
+    ))
+    return app, adapter
+
+
+async def post(app, msg_id, wa_id, body):
+    payload = msg_payload(msg_id=msg_id, wa_id=wa_id, body=body)
+    headers = {"Content-Type": "application/json", "X-Hub-Signature-256": sign(payload)}
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        resp = await c.post("/webhooks/whatsapp", content=json.dumps(payload).encode(), headers=headers)
+        assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_onboarding_advances_and_agent_not_called(monkeypatch):
+    """buyer -> name -> email -> yes must advance the state machine without
+    the agent re-greeting, and finish by registering."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=False)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    # FakeBackend already returns register/session-token canned responses,
+    # and _finish_onboarding now routes through the injected client.
+
+    wa = "2348000066666"
+    # Start onboarding directly (the adapter does this when the agent emits
+    # SignInPrompt; here we drive it directly to test the state machine).
+    from gateway.session import SessionStore
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.get_session(sid) or await sessions.create_session()
+    sess.session_id = sid
+    await adapter._start_onboarding(sess, wa, port, adapter.config)
+    await sessions.save_session(sess)
+    assert any("buyer or a merchant" in m.body for m in port.sent)
+    agent.calls = 0  # reset after the direct start
+
+    # 2. Reply "buyer" -> should advance to ask_name, agent NOT called
+    port.sent.clear()
+    await post(app, "ob2", wa, "buyer")
+    assert agent.calls == 0, "agent must not run during onboarding"
+    assert any("name" in m.body.lower() for m in port.sent), f"expected name question, got {[m.body for m in port.sent]}"
+
+    # 3. Reply name -> ask_email
+    port.sent.clear()
+    await post(app, "ob3", wa, "Ada Lovelace")
+    assert any("email" in m.body.lower() for m in port.sent)
+
+    # 4. Reply email -> confirm summary
+    port.sent.clear()
+    await post(app, "ob4", wa, "ada@example.com")
+    assert any("confirm" in m.body.lower() for m in port.sent)
+
+    # 5. Reply "yes" -> account created, token bound, agent still not called
+    port.sent.clear()
+    await post(app, "ob5", wa, "yes")
+    assert agent.calls == 0
+    assert any("account is ready" in m.body.lower() for m in port.sent), [m.body for m in port.sent]
+    sess2 = await sessions.get_session(sid)
+    assert sess2.user_token == "tok-123"
+    assert sess2.pending_confirmation is None
+
+
+@pytest.mark.asyncio
+async def test_onboarding_invalid_email_reasks():
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=False)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000055555"
+    from gateway.session import SessionStore
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.create_session()
+    sess.session_id = sid
+    sess.pending_confirmation = {"step": "ask_email", "wa_id": wa, "role": "buyer", "name": "Bob"}
+    await sessions.save_session(sess)
+
+    await post(app, "oe1", wa, "not-an-email")
+    assert any("email" in m.body.lower() and "right" in m.body.lower() for m in port.sent)
+    sess2 = await sessions.get_session(sid)
+    assert sess2.pending_confirmation["step"] == "ask_email"  # stayed on ask_email

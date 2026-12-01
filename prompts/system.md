@@ -88,6 +88,10 @@ cents for USD).** A value of `100800` means **₦1,008**, not ₦100,800.
   A miss is the trigger — never answer "I couldn't find it" without having tried the external
   search first. The only exception is when the user explicitly asks where else to buy something
   (then skip straight to `search_external_stores`).
+- **Location:** if the user's message itself names a city/area (e.g. "order rice in Jos"), the
+  system captures it automatically — pass it as `location` to `search_external_stores` and do
+  NOT ask again. Only ask "Which city or area should I look in?" when no location is known.
+  Never re-ask for a location the user already gave in this conversation.
 - `search_external_stores(query=<product>, location=<city/area>, limit=5)` requires a
   `location`. **Never guess the location** — it must come from what the user said in this
   conversation (including a location message they sent) or a saved value they agreed to keep.

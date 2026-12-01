@@ -58,8 +58,10 @@ class FakeBackend:
             if self.lookup_found:
                 return {"found": True, "user_id": "u1", "role": "buyer", "opted_out": False}
             return {"found": False}
+        if "register" in path:
+            return {"user_id": "u-new", "created": True}
         if "session-token" in path:
-            return {"access_token": "tok-123", "expires_in": 900, "user_id": "u1", "role": "buyer"}
+            return {"access_token": "tok-123", "expires_in": 900, "user_id": "u-new", "role": "buyer"}
         return {}
 
 

@@ -45,6 +45,29 @@ def _lock_key(wa_id: str) -> str:
     return f"wa:lock:{hashlib.sha256(wa_id.encode()).hexdigest()[:16]}"
 
 
+def _extract_user_message(msg: dict[str, Any]) -> str:
+    """Extract the user's text from any inbound Meta message type.
+
+    Handles text, interactive button replies, and interactive list replies so
+    tapping a product in a list or a "Checkout" button is understood as a real
+    message instead of "I didn't catch that.".
+    """
+    mtype = msg.get("type", "")
+    if mtype == "text":
+        return (msg.get("text", {}).get("body", "") or "").strip()
+    if mtype == "interactive":
+        interactive = msg.get("interactive", {}) or {}
+        itype = interactive.get("type", "")
+        if itype == "button_reply":
+            return (interactive.get("button_reply", {}).get("title", "") or "").strip()
+        if itype == "list_reply":
+            return (interactive.get("list_reply", {}).get("title", "") or "").strip()
+        return ""
+    # image / audio / etc. with a caption
+    caption = msg.get("caption") or msg.get(mtype, {}).get("caption") if isinstance(msg.get(mtype), dict) else msg.get("caption")
+    return (caption or "").strip()
+
+
 def _normalize_wa_id(wa_id: str | None) -> str | None:
     """Strip a leading '+' and whitespace from a WhatsApp ID.
 
@@ -276,7 +299,7 @@ class WhatsAppAdapter:
         # (D3). If unknown, the user may browse the catalog anonymously;
         # authentication (passwordless account creation) only happens
         # when they try to place an order.
-        user_message = msg.get("text", {}).get("body", "") or ""
+        user_message = _extract_user_message(msg)
         identity = None
         if not session.user_token and not self.config.get("whatsapp_echo_mode"):
             try:
@@ -310,12 +333,17 @@ class WhatsAppAdapter:
                 await _safe_send_text(self.port, wa_id, f"Echo: {body}")
             return Response(status_code=200)
 
-        # 6. Agent turn
-        # No hardcoded onboarding: the agent handles every message naturally
-        # (greeting, sign-in prompt, search, order, merchant questions, etc.).
-        session.pending_confirmation = None
+        # 6. Onboarding state machine: if we're mid-onboarding, handle the
+        # reply deterministically BEFORE running the agent, so "buyer"/"yes"
+        # advance the flow instead of being treated as a chat message.
+        if session.pending_confirmation and isinstance(session.pending_confirmation, dict) \
+                and session.pending_confirmation.get("step"):
+            handled = await self._handle_onboarding_reply(session, wa_id, user_message)
+            if handled:
+                await self.sessions.save_session(session)
+                return Response(status_code=200)
 
-        # â”€â”€ 6. Agent turn â”€â”€
+        # 6. Agent turn
         if not user_message.strip():
             await _safe_send_text(self.port, wa_id, "I didn't catch that.")
             return Response(status_code=200)
@@ -375,10 +403,23 @@ class WhatsAppAdapter:
             combined = " ".join(text_parts)
             await _safe_send_text(self.port, wa_id, truncate_text(combined))
 
-        if sign_in_requested:
-            # Unauthenticated user tried an action (e.g. checkout):
-            # start the onboarding state machine now.
-            await self._start_onboarding(session, wa_id, self.port, self.config)
+        if sign_in_requested and not (session.pending_confirmation or {}).get("step"):
+            # Unauthenticated user tried an action (e.g. checkout): start the
+            # onboarding state machine now (unless already mid-onboarding).
+            # Remember what they were trying to do so we can resume it after
+            # the account is created (like the web's resume_message).
+            resume = None
+            for ev in events:
+                if ev.get("type") == "ui_directive":
+                    d = ev.get("directive", {})
+                    if d.get("component") == "SignInPrompt":
+                        resume = (d.get("props", {}) or {}).get("resume_message")
+            session.pending_confirmation = {
+                "step": "ask_role",
+                "wa_id": wa_id,
+                "resume_message": resume or "Please continue my checkout.",
+            }
+            await _safe_send_text(self.port, wa_id, self._ask_question("ask_role", wa_id))
             await self.sessions.save_session(session)
 
         return Response(status_code=200)
@@ -483,6 +524,107 @@ class WhatsAppAdapter:
         await _safe_send_text(port, wa_id, self._ask_question("ask_role", wa_id))
         return Response(status_code=200)
 
+    async def _handle_onboarding_reply(
+        self, session, wa_id: str, user_message: str
+    ) -> bool:
+        """Advance the onboarding state machine by one step.
+
+        Returns True if the message was consumed by onboarding (caller should
+        not run the agent). Returns False to let the agent handle it.
+        """
+        state = session.pending_confirmation or {}
+        step = state.get("step", "")
+        text = (user_message or "").strip()
+        low = text.lower()
+
+        # Global commands
+        if low in ("start over", "restart"):
+            session.pending_confirmation = {"step": "ask_role", "wa_id": wa_id}
+            await _safe_send_text(self.port, wa_id, self._ask_question("ask_role", wa_id))
+            return True
+        if low == "skip" and step in ("ask_name",):
+            state["step"] = "ask_email"
+            session.pending_confirmation = state
+            await _safe_send_text(self.port, wa_id, self._ask_question("ask_email", wa_id))
+            return True
+        if low.startswith("change "):
+            parts = text.split(" ", 2)
+            if len(parts) == 3:
+                state[parts[1]] = parts[2]
+                session.pending_confirmation = state
+                await _safe_send_text(
+                    self.port, wa_id,
+                    f"Got it — {parts[1]} = {parts[2]}. {self._ask_question(step, wa_id)}",
+                )
+            else:
+                await _safe_send_text(self.port, wa_id, "Please say 'change <field> <value>'.")
+            return True
+
+        if step == "ask_role":
+            if low in ("buyer", "buy"):
+                state["role"] = "buyer"
+            elif low in ("merchant", "sell", "seller"):
+                state["role"] = "merchant_owner"
+            else:
+                await _safe_send_text(
+                    self.port, wa_id, "Please reply 'buyer' or 'merchant'."
+                )
+                return True
+            state["step"] = "ask_name"
+            session.pending_confirmation = state
+            await _safe_send_text(self.port, wa_id, self._ask_question("ask_name", wa_id))
+            return True
+
+        if step == "ask_name":
+            if not text:
+                await _safe_send_text(self.port, wa_id, "Please tell me your name.")
+                return True
+            state["name"] = text
+            state["step"] = "ask_email"
+            session.pending_confirmation = state
+            await _safe_send_text(self.port, wa_id, self._ask_question("ask_email", wa_id))
+            return True
+
+        if step == "ask_email":
+            email = text
+            if "@" not in email or "." not in email.split("@")[-1]:
+                await _safe_send_text(
+                    self.port, wa_id, "That email doesn't look right — please enter a valid email."
+                )
+                return True
+            state["email"] = email
+            state["step"] = "confirm"
+            session.pending_confirmation = state
+            summary = (
+                f"Please confirm your details:\n"
+                f"Role: {state.get('role', 'buyer')}\n"
+                f"Name: {state.get('name', '')}\n"
+                f"Email: {state.get('email', '')}\n"
+                f"Reply 'yes' to create your account, 'no' to go back, or 'change <field> <value>'."
+            )
+            await _safe_send_text(self.port, wa_id, summary)
+            return True
+
+        if step == "confirm":
+            if low in ("yes", "y", "ok", "confirm"):
+                await self._finish_onboarding(session, wa_id, self.port, self.config)
+                return True
+            if low in ("no", "n"):
+                state["step"] = "ask_email"
+                session.pending_confirmation = state
+                await _safe_send_text(self.port, wa_id, self._ask_question("ask_email", wa_id))
+                return True
+            # anything else: let the change handler deal with it, else re-ask
+            await _safe_send_text(
+                self.port, wa_id,
+                "Reply 'yes' to create your account, 'no' to go back, or 'change <field> <value>'.",
+            )
+            return True
+
+        # Unknown step: clear and let the agent take over
+        session.pending_confirmation = None
+        return False
+
     async def _finish_onboarding(
         self, session, wa_id: str, port: WhatsAppPort, config: dict
     ) -> None:
@@ -497,7 +639,21 @@ class WhatsAppAdapter:
             "role": draft.get("role", "buyer"),
             "display_name_hint": draft.get("display_name_hint"),
         }
-        reg = await self._backend_internal("/internal/whatsapp/register", payload)
+        # Prefer the injected backend client (tests stub this) so register
+        # goes through the same service-key path as production.
+        client = self._resolve_backend()
+        reg = None
+        if client is not None and hasattr(client, "call"):
+            try:
+                reg = await client.call(
+                    "POST", "/internal/whatsapp/register",
+                    json_body=payload,
+                    headers={"X-Service-Key": self.config.get("internal_service_key", "")},
+                )
+            except Exception:
+                reg = None
+        if reg is None:
+            reg = await self._backend_internal("/internal/whatsapp/register", payload)
         if reg is None:
             await _safe_send_text(
                 port,
@@ -512,10 +668,45 @@ class WhatsAppAdapter:
             session.role = tok["role"]
         else:
             session.user_id = reg.get("user_id")
-        await _safe_send_text(
-            port, wa_id, "Your account has been created! You can now browse and shop."
-        )
+        resume = draft.get("resume_message")
         session.pending_confirmation = None
+        await self.sessions.save_session(session)
+        await _safe_send_text(
+            port, wa_id, "Your account is ready! Let me continue where we left off."
+        )
+        # Resume the interrupted action (e.g. checkout) by replaying the
+        # original message through the agent now that we're authenticated.
+        if resume:
+            await _safe_send_text(port, wa_id, f"Continuing: {resume}")
+            agent = self._resolve_agent()
+            if agent is not None:
+                events: list[dict[str, Any]] = []
+                async for ev in agent.run_turn(
+                    session=session,
+                    user_message=resume,
+                    confirmed_token=None,
+                ):
+                    events.append(ev)
+                renderer = WhatsAppRenderer(self.port, self.config)
+                text_parts: list[str] = []
+                for ev in events:
+                    etype = ev.get("type")
+                    if etype == "text":
+                        c = (ev.get("content", "") or "").strip()
+                        if c:
+                            text_parts.append(c)
+                    elif etype == "ui_directive":
+                        d = ev.get("directive", {})
+                        try:
+                            await renderer.render_and_send(
+                                component=d.get("component", ""),
+                                props=d.get("props", {}) or {},
+                                to=wa_id,
+                            )
+                        except Exception:
+                            pass
+                if text_parts:
+                    await _safe_send_text(self.port, wa_id, truncate_text(" ".join(text_parts)))
 
     # ------------------------------------------------------------------
     # Signature verification
