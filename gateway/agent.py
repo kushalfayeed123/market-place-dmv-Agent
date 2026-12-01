@@ -321,6 +321,7 @@ class Agent:
                     for summary in _flush_summaries(turn_summary_buffer):
                         tool_parts.append(summary)
                         yield {"type": "text", "content": summary, "origin": "tool"}
+                    _record_turn_history(session, user_message, model_parts, tool_parts, tool_results)
                     return
 
                 if tool_calls_this_stream and tool_results:
@@ -445,6 +446,10 @@ class Agent:
                 for summary in _flush_summaries(turn_summary_buffer):
                     tool_parts.append(summary)
                     yield {"type": "text", "content": summary, "origin": "tool"}
+                # Persist history BEFORE returning so the next turn sees it.
+                _record_turn_history(
+                    session, user_message, model_parts, tool_parts, tool_results
+                )
                 return
 
         except Exception as e:
@@ -452,18 +457,11 @@ class Agent:
             self._debug.log_error(session_id, turn_id, "agent_error", str(e))
             yield {"type": "error", "error": "Something went wrong on my end. Please try again in a moment."}
         finally:
-            remember = getattr(session, "append_exchange", None)
-            if callable(remember):
-                # Record the user message and a summary of tool results so the
-                # next turn has context (e.g. which product was just shown, so
-                # "add it to my cart" resolves correctly).
-                assistant_text = " ".join(model_parts + tool_parts)
-                # Include any product ids from tool results in the history so
-                # _resolve_product_from_context can find them later.
-                tool_ids = _extract_ids_from_results(tool_results)
-                if tool_ids:
-                    assistant_text = (assistant_text + " " + " ".join(tool_ids)).strip()
-                remember(user_message, assistant_text.strip())
+            # Also record on early returns (confirmation_required, errors) so
+            # the user message at least lands in history.
+            _record_turn_history(
+                session, user_message, model_parts, tool_parts, tool_results
+            )
 
     # ------------------------------------------------------------------ intent
 
@@ -1739,6 +1737,29 @@ _SENSITIVE_KEYS = {
     "token", "access_token", "user_token", "user_confirmed_token",
     "confirmed_token", "password", "secret", "card_number", "cvv",
 }
+
+
+def _record_turn_history(
+    session: Any,
+    user_message: str,
+    model_parts: list[str],
+    tool_parts: list[str],
+    tool_results: list[dict[str, Any]],
+) -> None:
+    """Append this turn's exchange to session.history (idempotent-ish: called
+    once per turn via the finally block and on the normal return path)."""
+    remember = getattr(session, "append_exchange", None)
+    if not callable(remember):
+        return
+    assistant_text = " ".join(model_parts + tool_parts)
+    tool_ids = _extract_ids_from_results(tool_results)
+    if tool_ids:
+        assistant_text = (assistant_text + " " + " ".join(tool_ids)).strip()
+    # Avoid double-recording the same user message on the same turn.
+    if session.history and session.history[-1].get("role") == "user" \
+            and session.history[-1].get("content") == user_message:
+        return
+    remember(user_message, assistant_text.strip())
 
 
 def _extract_ids_from_results(tool_results: list[dict[str, Any]]) -> list[str]:

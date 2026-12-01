@@ -93,7 +93,10 @@ async def test_add_to_cart_resolves_from_context():
     # Turn 1: show the product (model text contains the id)
     async for _ in agent.run_turn(session=session, user_message="find tile cleaner"):
         pass
-    # history should now contain the product id (from the model's text output)
+    # The assistant message must be recorded in history (even if the id is
+    # also captured from tool results, the text itself should be there).
+    assistant_msgs = [m for m in session.history if m.get("role") == "assistant"]
+    assert assistant_msgs, f"no assistant message recorded: {session.history}"
     all_hist = " ".join(m.get("content", "") for m in session.history)
     assert PRODUCT_ID in all_hist, session.history
 
