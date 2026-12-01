@@ -364,6 +364,10 @@ class WhatsAppAdapter:
             confirmed_token=None,
         ):
             events.append(ev)
+        # Persist the session (cart, history, token) after EVERY turn so the
+        # next message sees the accumulated state — same as the web /sse path
+        # which calls save_session at the end of each streamed turn.
+        await self.sessions.save_session(session)
 
         # Coalesce all text events into ONE message so the reply reads as a
         # single natural sentence instead of many fragments. Directives are

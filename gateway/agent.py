@@ -454,7 +454,16 @@ class Agent:
         finally:
             remember = getattr(session, "append_exchange", None)
             if callable(remember):
-                remember(user_message, ("".join(model_parts) or " ".join(tool_parts)).strip())
+                # Record the user message and a summary of tool results so the
+                # next turn has context (e.g. which product was just shown, so
+                # "add it to my cart" resolves correctly).
+                assistant_text = " ".join(model_parts + tool_parts)
+                # Include any product ids from tool results in the history so
+                # _resolve_product_from_context can find them later.
+                tool_ids = _extract_ids_from_results(tool_results)
+                if tool_ids:
+                    assistant_text = (assistant_text + " " + " ".join(tool_ids)).strip()
+                remember(user_message, assistant_text.strip())
 
     # ------------------------------------------------------------------ intent
 
@@ -834,14 +843,30 @@ class Agent:
         return result
 
     async def _enrich_add_to_cart(self, args: dict[str, Any], session: Session) -> dict[str, Any]:
-        """Price, stock and names come from the catalog, never from the model."""
+        """Price, stock and names come from the catalog, never from the model.
+
+        If the model calls add_to_cart without an id (e.g. the user said "add it
+        to my cart" right after we showed a product), resolve the id from the
+        last product the agent showed in this session — same context tracking
+        the web UI gets from its transcript.
+        """
         from mcp_server.backend_client import ToolError
         from mcp_server.tools.catalog import _map_product_detail
 
         product_id = args.get("product_id")
         variant_id = args.get("variant_id")
         if not product_id and not variant_id:
-            raise ToolError("add_to_cart needs a product_id or a variant_id.", error_kind="validation_error")
+            # Context resolution: look at recent history for a product id that
+            # was shown/discussed in this session.
+            resolved = self._resolve_product_from_context(session)
+            if resolved:
+                product_id = resolved
+                logger.info("add_to_cart resolved product_id=%s from session context", product_id)
+            else:
+                raise ToolError(
+                    "add_to_cart needs a product_id or a variant_id.",
+                    error_kind="validation_error",
+                )
         if not product_id:
             return args  # variant only: nothing to verify against
         body = await self._client.call(
@@ -891,6 +916,26 @@ class Agent:
             "quantity_available": int(stock or 0) if policy == "tracked" else None,
             "max_quantity": 1 if single_unit else None,
         }
+
+    def _resolve_product_from_context(self, session: Session) -> str | None:
+        """Find the most recent product id mentioned in this session's history.
+
+        The history stores user/assistant text. Product ids appear when the
+        agent discussed a product (e.g. in a search result summary). We scan
+        from newest to oldest and return the first UUID-shaped token that
+        looks like a product id.
+        """
+        import re as _re
+        history = getattr(session, "history", None) or []
+        uuid_re = _re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", _re.I)
+        for msg in reversed(history):
+            content = msg.get("content", "") if isinstance(msg, dict) else ""
+            if not content:
+                continue
+            m = uuid_re.search(content)
+            if m:
+                return m.group(0)
+        return None
 
     async def _exec_vector_tool(self, tool_name: str, args: dict[str, Any], session: Session) -> dict[str, Any]:
         """semantic_search: knowledge base first, then the LIVE catalog for product questions.
@@ -1694,6 +1739,21 @@ _SENSITIVE_KEYS = {
     "token", "access_token", "user_token", "user_confirmed_token",
     "confirmed_token", "password", "secret", "card_number", "cvv",
 }
+
+
+def _extract_ids_from_results(tool_results: list[dict[str, Any]]) -> list[str]:
+    """Pull product/variant UUIDs out of tool result contents so they land in
+    session history and can be resolved later by context (e.g. "add it")."""
+    import re as _re
+    uuid_re = _re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", _re.I)
+    ids: list[str] = []
+    for r in tool_results:
+        content = r.get("content", "") if isinstance(r, dict) else ""
+        if isinstance(content, str):
+            for m in uuid_re.findall(content):
+                if m not in ids:
+                    ids.append(m)
+    return ids[:5]
 
 
 def _strip_sensitive(data: Any) -> Any:
