@@ -276,6 +276,12 @@ class WhatsAppAdapter:
 
             # Collect events from the agent turn.
             agent = self._resolve_agent()
+            if agent is None:
+                await _safe_send_text(
+                    self.port, wa_id,
+                    "The assistant isn't available right now — please try again in a moment.",
+                )
+                return Response(status_code=200)
             events: list[dict[str, Any]] = []
             async for ev in agent.run_turn(
                 session=session,

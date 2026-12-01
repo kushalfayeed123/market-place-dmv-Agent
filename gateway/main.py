@@ -326,8 +326,22 @@ async def lifespan(app: FastAPI):
             backend_client=None,  # resolved lazily via _backend_factory
         )
         # Wire lazy factories so the adapter always sees the live instances.
-        app.state.whatsapp_adapter._agent_factory = lambda: app.state.agent
-        app.state.whatsapp_adapter._backend_factory = lambda: app.state.backend_client
+        # IMPORTANT: the factories must call the getters (get_agent /
+        # get_backend_client) which CREATE the singletons on first use and
+        # store them on app.state — reading app.state.agent directly returns
+        # None until someone has called get_agent() once.
+        def _get_agent():
+            agent = get_agent()
+            app.state.agent = agent  # ensure app.state reflects it
+            return agent
+
+        def _get_backend():
+            client = get_backend_client()
+            app.state.backend_client = client
+            return client
+
+        app.state.whatsapp_adapter._agent_factory = _get_agent
+        app.state.whatsapp_adapter._backend_factory = _get_backend
         logger.info("WhatsApp adapter initialised (provider=%s, echo=%s)", config["wa_provider"], config["whatsapp_echo_mode"])
 
     tasks = [
