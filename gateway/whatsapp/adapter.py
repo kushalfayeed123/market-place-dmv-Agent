@@ -337,20 +337,24 @@ class WhatsAppAdapter:
         ):
             events.append(ev)
 
-        # Render every event through the WhatsApp renderer and dispatch.
+        # Coalesce all text events into ONE message so the reply reads as a
+        # single natural sentence instead of many fragments. Directives are
+        # still sent as their own interactive messages after the text.
         renderer = WhatsAppRenderer(self.port, self.config)
+        text_parts: list[str] = []
+        sign_in_requested = False
         for ev in events:
             etype = ev.get("type")
             if etype == "text":
-                await _safe_send_text(
-                    self.port,
-                    wa_id,
-                    truncate_text(ev.get("content", "")),
-                )
+                content = (ev.get("content", "") or "").strip()
+                if content:
+                    text_parts.append(content)
             elif etype == "ui_directive":
                 directive = ev.get("directive", {})
                 comp = directive.get("component", "")
                 props = directive.get("props", {}) or {}
+                if comp == "SignInPrompt":
+                    sign_in_requested = True
                 try:
                     await renderer.render_and_send(
                         component=comp, props=props, to=wa_id
@@ -362,18 +366,22 @@ class WhatsAppAdapter:
                         exc,
                     )
             elif etype == "error":
-                await _safe_send_text(
-                    self.port,
-                    wa_id,
-                    truncate_text(ev.get("error", "Something went wrong.")),
+                text_parts.append(
+                    truncate_text(ev.get("error", "Something went wrong."))
                 )
-            elif etype == "ui_directive" and comp == "SignInPrompt":
-                # Unauthenticated user tried an action (e.g. checkout):
-                # start the onboarding state machine now.
-                await self._start_onboarding(session, wa_id, self.port, self.config)
-                await self.sessions.save_session(session)
 
-                return Response(status_code=200)
+        # Send the coalesced text as a single WhatsApp message.
+        if text_parts:
+            combined = " ".join(text_parts)
+            await _safe_send_text(self.port, wa_id, truncate_text(combined))
+
+        if sign_in_requested:
+            # Unauthenticated user tried an action (e.g. checkout):
+            # start the onboarding state machine now.
+            await self._start_onboarding(session, wa_id, self.port, self.config)
+            await self.sessions.save_session(session)
+
+        return Response(status_code=200)
 
     # ------------------------------------------------------------------
     # Backend internal calls (M2 identity + session token)
