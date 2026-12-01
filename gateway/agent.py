@@ -960,6 +960,10 @@ class Agent:
         try:
             # Shopping endpoint first (product pages with prices); if it
             # returns nothing, fall back to the general web endpoint.
+            # Use multiple location-rich query templates so the general web
+            # search surfaces actual stores in the requested city.
+            from gateway.whatsapp.serper import WEB_FALLBACK_TEMPLATES
+
             resp = await search_port.search_shopping(
                 query=query, country="ng", location=location, limit=limit
             )
@@ -968,10 +972,27 @@ class Agent:
                     "EXTERNAL_SEARCH shopping empty for %r in %r — trying general web search",
                     query, location,
                 )
-                resp = await search_port.search_web(
-                    query=f"{query} {location} Nigeria buy price store",
-                    country="ng", location=location, limit=limit,
-                )
+                accumulated: list = []
+                seen_domains: set[str] = set()
+                for tmpl in WEB_FALLBACK_TEMPLATES:
+                    q = tmpl.format(query=query, location=location)
+                    web_resp = await search_port.search_web(
+                        query=q, country="ng", location=location, limit=limit
+                    )
+                    for r in web_resp.results:
+                        if r.store_domain in seen_domains:
+                            continue
+                        seen_domains.add(r.store_domain)
+                        accumulated.append(r)
+                    if len(accumulated) >= limit:
+                        break
+                # Wrap accumulated results in a SearchResponse-like object
+                class _Acc:
+                    def __init__(self, items, provider):
+                        self.results = items
+                        self.provider = provider
+                        self.raw_count = len(items)
+                resp = _Acc(accumulated[:limit], "serper")
             logger.info(
                 "EXTERNAL_SEARCH RESULT provider=%s raw_count=%d returned=%d query=%r location=%r",
                 resp.provider, resp.raw_count, len(resp.results), query, location,
