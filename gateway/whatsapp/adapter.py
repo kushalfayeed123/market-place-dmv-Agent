@@ -372,14 +372,19 @@ class WhatsAppAdapter:
         # Coalesce all text events into ONE message so the reply reads as a
         # single natural sentence instead of many fragments. Directives are
         # still sent as their own interactive messages after the text.
+        # Dedupe repeated text parts (same content already sent this turn or
+        # in recent history) so the user never sees the same sentence twice.
         renderer = WhatsAppRenderer(self.port, self.config)
         text_parts: list[str] = []
         sign_in_requested = False
+        seen_text: set[str] = set()
         for ev in events:
             etype = ev.get("type")
             if etype == "text":
                 content = (ev.get("content", "") or "").strip()
-                if content:
+                # Skip empty and exact duplicates within this turn.
+                if content and content not in seen_text:
+                    seen_text.add(content)
                     text_parts.append(content)
             elif etype == "ui_directive":
                 directive = ev.get("directive", {})
@@ -398,14 +403,26 @@ class WhatsAppAdapter:
                         exc,
                     )
             elif etype == "error":
-                text_parts.append(
-                    truncate_text(ev.get("error", "Something went wrong."))
-                )
+                msg = truncate_text(ev.get("error", "Something went wrong."))
+                if msg not in seen_text:
+                    seen_text.add(msg)
+                    text_parts.append(msg)
 
         # Send the coalesced text as a single WhatsApp message.
         if text_parts:
             combined = " ".join(text_parts)
-            await _safe_send_text(self.port, wa_id, truncate_text(combined))
+            # Final guard: don't send a message that is identical to the last
+            # one we sent in this session (prevents repeated replies).
+            last_sent = getattr(session, "_last_sent_text", None)
+            if combined != last_sent:
+                session._last_sent_text = combined
+                await _safe_send_text(self.port, wa_id, truncate_text(combined))
+            else:
+                # Same as last time — send a short natural follow-up instead.
+                await _safe_send_text(
+                    self.port, wa_id,
+                    "Is there anything else I can help you with?",
+                )
 
         if sign_in_requested and not (session.pending_confirmation or {}).get("step"):
             # Unauthenticated user tried an action (e.g. checkout): start the

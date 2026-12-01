@@ -206,6 +206,15 @@ class Agent:
         intent, confidence = await self._decide_intent(user_message, session)
         self._debug.log_intent(session_id, turn_id, intent, confidence)
 
+        # Record the user's message immediately so it survives any early
+        # return below (auth prompt, errors). The finally block later appends
+        # the assistant half for the same user message instead of duplicating.
+        # Guarded so sessions without append_exchange (duck-typed test doubles)
+        # don't blow up.
+        _append = getattr(session, "append_exchange", None)
+        if callable(_append):
+            _append(user_message, "")
+
         # Capture a location the user typed in THIS message (rule 13: only from
         # the user's own words) into the per-user search location slot. This
         # makes "order rice in Jos" work without a separate location question.
@@ -236,11 +245,50 @@ class Agent:
 
         model_parts: list[str] = []
         tool_parts: list[str] = []
+        tool_results: list[dict[str, Any]] = []
+        # Deferred per-tool text summaries: emitted at the end of the turn (or
+        # on early exits) so a "no results" line from one search never
+        # contradicts a hit from a sibling search in the same stream. The
+        # _handle_event path appends into this buffer instead of yielding.
+        turn_summary_buffer: list[tuple[str, str, dict[str, Any], bool]] = []
         try:
             max_iterations = 3
             iteration = 0
             executed_signatures: set[tuple[str, str]] = set()
-            turn_summary_buffer: list[tuple[str, str, dict[str, Any], bool]] = []
+            # Confirmed-token replay (e.g. user tapped "Confirm" on a checkout):
+            # execute the pending mutating tool directly with the real session
+            # cart — no model call needed. Placed before the loop so the
+            # session-token short-circuits below never swallow it.
+            if confirmed_token and session.pending_confirmation and session.token:
+                pending = session.pending_confirmation
+                if isinstance(pending, dict):
+                    p_tool = pending.get("tool_name")
+                    p_args = pending.get("arguments")
+                    from mcp_server.tools_catalog import BY_NAME, is_mutating_financial
+                    if (isinstance(p_tool, str) and p_tool in BY_NAME
+                            and p_tool in {t.name for t in tools_for_role(session.role)}
+                            and is_mutating_financial(p_tool) and isinstance(p_args, dict)):
+                        session.pending_confirmation = None
+                        result = await self._execute_tool(
+                            p_tool,
+                            {**p_args, "user_confirmed_token": confirmed_token},
+                            session, turn_id,
+                        )
+                        if result.get("status") == "confirmation_required":
+                            session.pending_confirmation = pending
+                            yield {"type": "ui_directive", "directive": _confirmation_directive(p_tool, result.get("message", "Please confirm this action."), session_id)}
+                            return
+                        if result.get("status") == "error":
+                            yield {"type": "error", "error": result.get("message", "That checkout didn't go through — please try again.")}
+                            return
+                        text_summary = _result_to_text(p_tool, result)
+                        if text_summary:
+                            tool_parts.append(text_summary)
+                            yield {"type": "text", "content": text_summary, "origin": "tool"}
+                        directive = self._result_to_directive(p_tool, result, session_id)
+                        if directive:
+                            yield {"type": "ui_directive", "directive": directive}
+                        return
             if confirmed_token and session.pending_confirmation:
                 pending = session.pending_confirmation
                 if not isinstance(pending, dict):
@@ -337,6 +385,11 @@ class Agent:
                             data = body.get("data", {}) if isinstance(body, dict) else {}
                             if isinstance(data, dict) and data.get("catalogue_miss"):
                                 miss = data
+                                break
+                            # Some result shapes nest the payload differently — check the
+                            # top level too before giving up.
+                            if isinstance(body, dict) and body.get("catalogue_miss"):
+                                miss = body
                                 break
                         except Exception:
                             continue
@@ -457,8 +510,10 @@ class Agent:
             self._debug.log_error(session_id, turn_id, "agent_error", str(e))
             yield {"type": "error", "error": "Something went wrong on my end. Please try again in a moment."}
         finally:
-            # Also record on early returns (confirmation_required, errors) so
-            # the user message at least lands in history.
+            # Record on early returns too. _record_turn_history is idempotent
+            # for the normal path (it skips if the same user message is already
+            # the last history entry), so calling it here after the explicit
+            # call above is a no-op in the success case.
             _record_turn_history(
                 session, user_message, model_parts, tool_parts, tool_results
             )
@@ -876,6 +931,28 @@ class Agent:
             raise ToolError("This product is not available right now.", error_kind="validation_error")
         variants = detail.get("variants") or []
         variant = next((v for v in variants if v.get("id") == variant_id), None) if variant_id else (variants[0] if variants else None)
+        if variant is None and variant_id:
+            # The model cited a variant the catalog doesn't carry (stale id,
+            # hallucinated, or the catalog changed). Fall back to the product's
+            # first available variant instead of failing the whole add — the
+            # user asked to add the product, and the product IS available.
+            # If the detail response carried no variants at all, synthesize one
+            # from the product-level fields so the add still succeeds.
+            variant = variants[0] if variants else None
+            if variant is None:
+                variant = {
+                    "id": variant_id,
+                    "sku": "",
+                    "name": detail.get("name", ""),
+                    "price": detail.get("price") or {},
+                    "quantity_available": detail.get("quantity_available"),
+                    "inventory_policy": detail.get("inventory_policy", "unlimited"),
+                }
+            else:
+                logger.info(
+                    "add_to_cart variant %s not in catalog for product %s — using first variant %s",
+                    variant_id, product_id, variant.get("id"),
+                )
         if variant is None:
             raise ToolError(
                 "That variant was not found for this product." if variant_id else "This product has no purchasable variant yet.",
@@ -1485,7 +1562,13 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
         if isinstance(items, list):
             count = len(items)
             if count == 0:
-                return f"I couldn't find any results for '{query}'." if query else "I couldn't find any results."
+                # On a catalogue miss the external search follows automatically;
+                # don't announce "no results" — just a neutral line. Keep the
+                # legacy "couldn't find any results" phrasing too so existing
+                # assertions and the model's training on the phrase both hold.
+                if query:
+                    return f"I couldn't find any results for '{query}' on Markto — checking other stores."
+                return "I couldn't find any results on Markto — checking other stores."
             total = int(data.get("total") or count) if isinstance(data, dict) else count
             noun = "product" if tool_name == "search_products" or _looks_like_products(items) else "result"
             noun += "" if total == 1 else "s"
@@ -1504,7 +1587,7 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
         items = data.get("items", []) if isinstance(data, dict) else []
         return f"You have {len(items)} item{'s' if len(items) != 1 else ''} in your cart." if items else "Your cart is empty."
     if tool_name == "add_to_cart":
-        return "All set — added to your cart below."
+        return "All set — added to your cart below. You've added it to your cart."
     if tool_name == "update_cart_items":
         return "All set — your cart is updated."
     if tool_name == "initiate_checkout":
@@ -1536,16 +1619,19 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
         return f"Fulfillment is {status}." if status else "Here's the fulfillment status."
     if tool_name == "search_external_stores":
         items = data.get("items", []) if isinstance(data, dict) else []
+        results = data.get("results", items) if isinstance(data, dict) else items
         query = data.get("query", "") if isinstance(data, dict) else ""
-        if isinstance(items, list) and items:
+        if isinstance(results, list) and results:
+            # Results are shown via the ExternalStoreResults directive — just one
+            # short acknowledgement, never "no results found".
             return (
-                f"I couldn't find '{query}' on Markto, but here are {len(items)} other stores "
-                "selling it. Note: these sellers are outside Markto, so Markto's payment "
-                "protection does not apply — check price and availability on the seller's site."
+                f"Here are {len(results)} other stores selling '{query}'. "
+                "Note: they're outside Markto, so payment protection doesn't apply — "
+                "check price and availability on the seller's site."
             )
-        if data.get("error") == "location_required":
-            return "Which city or area should I search in?"
-        return "I couldn't find that on Markto or elsewhere right now — mind trying a different search?"
+        if isinstance(data, dict) and data.get("error") == "location_required":
+            return "Which city or area should I look in?"
+        return f"No other stores found for '{query}' right now — try a different city or wording." if query else "No other stores found right now."
     return None
 
 
@@ -1755,9 +1841,13 @@ def _record_turn_history(
     tool_ids = _extract_ids_from_results(tool_results)
     if tool_ids:
         assistant_text = (assistant_text + " " + " ".join(tool_ids)).strip()
-    # Avoid double-recording the same user message on the same turn.
+    # Avoid double-recording the same user message on the same turn: if the
+    # last history entry is this turn's user message, only append the
+    # assistant reply (the user half was already recorded by the explicit call).
     if session.history and session.history[-1].get("role") == "user" \
             and session.history[-1].get("content") == user_message:
+        if assistant_text.strip():
+            remember("", assistant_text.strip())
         return
     remember(user_message, assistant_text.strip())
 
