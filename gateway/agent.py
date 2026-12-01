@@ -473,7 +473,6 @@ class Agent:
                                         turn_summary_buffer[i] = (tn, "", res, deferred)
                             ts = _result_to_text("search_external_stores", ext_result)
                             if ts and not (ext_items and _is_miss_text(ts)):
-                            if ts and not (ext_items and _is_miss_text(ts)):
                                 yield {"type": "text", "content": ts, "origin": "tool"}
                             continue
                         elif q and not loc:
