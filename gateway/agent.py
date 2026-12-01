@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from gateway.money import format_money, llm_view
-from gateway.search_pipeline import search_catalog
+from gateway.search_pipeline import search_catalog, tokenize
 from gateway.tokens import normalize_token
 
 from gateway.debug import DebugTracer
@@ -446,8 +446,20 @@ class Agent:
                             d = self._result_to_directive("search_external_stores", ext_result, session_id)
                             if d:
                                 yield {"type": "ui_directive", "directive": d}
+                            # If the external search DID return results, suppress any
+                            # "couldn't find / no results" miss text emitted earlier in
+                            # this same turn — never contradict a tool result.
+                            ext_items = (ext_result.get("data") or {}).get("items") or []
+                            if ext_items:
+                                tool_parts[:] = [
+                                    t for t in tool_parts
+                                    if not _is_miss_text(t)
+                                ]
+                                for i, (tn, txt, res, deferred) in enumerate(turn_summary_buffer):
+                                    if _is_miss_text(txt):
+                                        turn_summary_buffer[i] = (tn, "", res, deferred)
                             ts = _result_to_text("search_external_stores", ext_result)
-                            if ts:
+                            if ts and not (ext_items and _is_miss_text(ts)):
                                 yield {"type": "text", "content": ts, "origin": "tool"}
                             continue
                         elif q and not loc:
@@ -1059,25 +1071,119 @@ class Agent:
             meta = d.get("metadata") or {}
             return d.get("kind") == "product" or meta.get("kind") == "product" or bool(meta.get("product_id"))
 
-        if query and not any(is_product_doc(d) for d in docs) and not _POLICY_QUERY.search(query):
+        # Tokenise the query so we can distinguish a full-text search from a
+        # browse‑style request such as "list all products" or "show me everything".
+        tokens = tokenize(query) if query else []
+
+        # ------------------------------------------------------------------
+        # 1️⃣  Browse‑style query (no significant keywords) — go straight to
+        #     the live catalogue so the user sees *all* active products, not a
+        #     handful of KB chunks.
+        # ------------------------------------------------------------------
+        if query and not _POLICY_QUERY.search(query) and not tokens:
+            try:
+                live = await self._search_products({"q": query, "limit": max(top_k * 2, 20)}, session)
+                if live["items"]:
+                    live["strategy"] = "live_catalog"
+                    return live
+                # Catalogue miss — fall through to external search below.
+            except Exception:
+                logger.exception("live catalog browse failed query=%r", query)
+
+        # ------------------------------------------------------------------
+        # 2️⃣  Full‑text search — look for product‑shaped docs in the KB first.
+        # ------------------------------------------------------------------
+        if query and not _POLICY_QUERY.search(query):
+            product_hits = [d for d in docs if is_product_doc(d)]
+
+            if product_hits:
+                # Hydrate KB product docs into real product cards so that both
+                # the web UI and the WhatsApp agent render the same shape
+                # (name + price).  If hydration fails, fall through to the raw
+                # docs below.
+                try:
+                    cards = await self._hydrate_product_docs(product_hits, session, limit=top_k)
+                    if cards:
+                        return {"items": cards, "query": query, "count": len(cards),
+                                "sources": [_kb_doc_to_source(d) for d in product_hits],
+                                "strategy": "kb+live"}
+                except Exception:
+                    logger.exception("product doc hydration failed")
+
+            # No KB product hits (or hydration failed) — search the live catalog.
             try:
                 live = await self._search_products({"q": query, "limit": top_k * 2}, session)
                 if live["items"]:
                     live["strategy"] = "live_catalog:" + live["strategy"]
                     return live
-                # Catalogue miss: the system prompt mandates an external web
-                # search follow-up. We signal this so the turn loop calls
-                # search_external_stores next with the original query.
-                live["catalogue_miss"] = True
-                live["catalogue_miss_query"] = query
-                live["catalogue_miss_location"] = session.search_location or ""
-                return live
             except Exception:
-                logger.exception("live catalog fallback failed query=%r", query)
+                logger.exception("live catalog search failed query=%r", query)
 
+        # ------------------------------------------------------------------
+        # 3️⃣  No product docs found anywhere — catalogue miss → external search.
+        #     Only a REAL product query (has significant tokens) triggers the
+        #     miss/external-search signal. A browse request that genuinely
+        #     returns zero just reports an empty catalogue calmly.
+        # ------------------------------------------------------------------
+        if query and not _POLICY_QUERY.search(query):
+            live = await self._search_products({"q": query, "limit": top_k * 2}, session)
+            if live["items"]:
+                if tokens:
+                    live["catalogue_miss"] = True
+                    live["catalogue_miss_query"] = query
+                    live["catalogue_miss_location"] = session.search_location or ""
+                return live
+            # If the catalogue really has nothing, say so calmly.
+            return {"items": [], "query": query, "count": 0, "sources": []}
+
+        # ------------------------------------------------------------------
+        # 4️⃣  Return whatever docs we have (KB may have non‑product docs only).
+        # ------------------------------------------------------------------
         if not docs:
             return {"items": [], "query": query, "count": 0, "sources": []}
         return {"items": docs, "query": query, "count": len(docs), "sources": [_kb_doc_to_source(d) for d in docs]}
+
+    # ------------------------------------------------------------------
+    # Hydrate KB product documents into real product cards via the live catalog.
+    # ------------------------------------------------------------------
+    async def _hydrate_product_docs(self, product_hits: list[dict[str, Any]],
+                                    session: Session, limit: int) -> list[dict[str, Any]] | None:
+        """Fetch each KB product doc's product_id from the live catalog and
+        return a list of ProductCardView‑shaped dicts (name, price, id, etc.).
+        Returns None if every fetch fails."""
+        from mcp_server.tools.catalog import _map_product_card, _map_product_detail
+
+        seen_ids: set[str] = set()
+        cards: list[dict[str, Any]] = []
+
+        for d in product_hits[:limit]:
+            meta = d.get("metadata") or {}
+            pid = meta.get("product_id")
+            if not pid:
+                continue
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+
+            try:
+                body = await self._client.call(
+                    "GET", "/catalog/products/{product_id}",
+                    token=None,
+                    path_params={"product_id": pid},
+                    correlation_id=session.session_id,
+                )
+                detail = _map_product_detail(body).model_dump()
+                card = _map_product_card(detail).model_dump()
+                # Preserve the KB relevance score in a lightweight prop so the
+                # model can still rank/order if it wishes.
+                card["_kb_score"] = d.get("score", 0.0)
+                cards.append(card)
+            except Exception:
+                logger.warning("hydrate product %s from KB failed", pid)
+                # continue to next pid; if we end up with zero cards we’ll fall
+                # back to the raw docs below.
+
+        return cards if cards else None
 
     async def _exec_external_search(self, args: dict[str, Any], session: Session) -> dict[str, Any]:
         """Run the external web store search via the SearchPort.
@@ -1637,6 +1743,23 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
 
 def _looks_like_products(items: list) -> bool:
     return bool(items) and isinstance(items[0], dict) and "price" in items[0] and "name" in items[0]
+
+
+_MISS_PHRASES = (
+    "couldn't find any results",
+    "no results",
+    "couldn't find",
+    "nothing on markto",
+    "no products found",
+    "no external results",
+)
+
+
+def _is_miss_text(text: str) -> bool:
+    """True if a tool-summary text claims an absence of results (used to suppress
+    a miss line when a later sibling search in the SAME turn actually found hits)."""
+    t = (text or "").lower()
+    return any(p in t for p in _MISS_PHRASES)
 
 
 def _result_has_items(result: dict[str, Any]) -> bool:
