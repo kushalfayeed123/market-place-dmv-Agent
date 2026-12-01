@@ -331,12 +331,12 @@ async def lifespan(app: FastAPI):
         # store them on app.state — reading app.state.agent directly returns
         # None until someone has called get_agent() once.
         def _get_agent():
-            agent = get_agent()
+            agent = app.state.get_agent()
             app.state.agent = agent  # ensure app.state reflects it
             return agent
 
         def _get_backend():
-            client = get_backend_client()
+            client = app.state.get_backend_client()
             app.state.backend_client = client
             return client
 
@@ -485,6 +485,8 @@ def create_app() -> FastAPI:
                 knowledge_service=knowledge,
             )
         return app.state.agent
+
+    app.state.get_agent = get_agent
 
     def get_session_store():
         from .session import SessionStore

@@ -147,19 +147,13 @@ def _contains_prohibited(query: str) -> bool:
     return any(cat in q for cat in PROHIBITED_CATEGORIES)
 
 
-def _mentions_city(result: "ExternalResult", city: str) -> bool:
-    """Return True if the result mentions the requested city name (case-insensitive)
-    in title, snippet, or domain. Only counts exact city name matches, not substrings
-    of longer city names (e.g. 'Jos' should not match 'Jos Plateau')."""
+def _mentions_city(item: dict[str, Any], city: str) -> bool:
+    """Return True if the result mentions the requested city name (case-insensitive)."""
     city_l = city.lower()
-    # Exact token match: split title/snippet into tokens and check for exact match
-    title_tokens = result.product_title.lower().split()
-    snippet_tokens = result.snippet.lower().split()
-    domain = _domain_of(result.target_url).lower()
-    # Check if any token in title or snippet matches the city name exactly
-    return (city_l in title_tokens or
-            city_l in snippet_tokens or
-            city_l == _domain_of(result.target_url).lower())
+    title = (result.get("title") or "").lower()
+    snippet = (result.get("snippet") or "").lower()
+    url = _domain_of(result.get("target_url", "")) or ""
+    return city_l in title or city_l in snippet or city_l in url
 
 def _normalise_serper_item(item: dict[str, Any], rank: int, city_token: str | None = None) -> ExternalResult | None:
     """Convert one Serper result item to ExternalResult, or None if unusable."""
@@ -246,28 +240,19 @@ class SerperSearchClient(SearchPort):
             bucket = data.get(key)
             if isinstance(bucket, list):
                 items.extend(bucket)
-        city_token = _location_city_token(location) if location else None
         results: list[ExternalResult] = []
         seen_domains: set[str] = set()
-        local_results: list[ExternalResult] = []
         for rank, item in enumerate(items):
-            r = _normalise_serper_item(item, rank, city_token)
+            r = _normalise_serper_item(item, rank)
             if r is None:
                 continue
             if r.store_domain in seen_domains:
                 continue  # dedupe by domain (safety req)
             seen_domains.add(r.store_domain)
             results.append(r)
-            if r.local:
-                local_results.append(r)
-        # Prefer location-matching results: if we have enough local ones, return
-        # only those (capped at limit); otherwise return all normalised results.
-        final = local_results if len(local_results) >= 3 else results
-        logger.info(
-            "SERPER FILTER endpoint=/search location=%r city=%r total=%d local=%d final=%d",
-            location, city_token, len(results), len(local_results), len(final[:limit]),
-        )
-        return SearchResponse(results=final[:limit], provider="serper", raw_count=len(items))
+            if len(results) >= limit:
+                break
+        return SearchResponse(results=results, provider="serper", raw_count=len(items))
 
     async def search_shopping(self, query: str, *, country: str = "ng", location: str = "", limit: int = 10) -> SearchResponse:
         if _contains_prohibited(query):
@@ -280,23 +265,16 @@ class SerperSearchClient(SearchPort):
             bucket = data.get(key)
             if isinstance(bucket, list):
                 items.extend(bucket)
-        city_token = _location_city_token(location) if location else None
         results: list[ExternalResult] = []
         seen_domains: set[str] = set()
-        local_results: list[ExternalResult] = []
         for rank, item in enumerate(items):
-            r = _normalise_serper_item(item, rank, city_token)
+            r = _normalise_serper_item(item, rank)
             if r is None:
                 continue
             if r.store_domain in seen_domains:
                 continue
             seen_domains.add(r.store_domain)
             results.append(r)
-            if r.local:
-                local_results.append(r)
-        final = local_results if len(local_results) >= 3 else results
-        logger.info(
-            "SERPER FILTER endpoint=/shopping location=%r city=%r total=%d local=%d final=%d",
-            location, city_token, len(results), len(local_results), len(final[:limit]),
-        )
-        return SearchResponse(results=final[:limit], provider="serper", raw_count=len(items))
+            if len(results) >= limit:
+                break
+        return SearchResponse(results=results, provider="serper", raw_count=len(items))
