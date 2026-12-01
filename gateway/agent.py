@@ -93,6 +93,14 @@ def _is_how_to_query(message: str) -> bool:
 # Questions a live catalog search cannot answer (they belong to the knowledge base).
 _POLICY_QUERY = re.compile(r"\b(policy|policies|return|refund|shipping|delivery|payment method|faq|track|how (do|to|can))\b", re.I)
 
+
+def _fake_search_client():
+    """Indirection so tests can monkeypatch the fake SearchPort used when no
+    SEARCH_API_KEY is configured."""
+    from gateway.whatsapp.search_port import FakeSearchClient
+
+    return FakeSearchClient()
+
 _MERCHANT_ROLES = {"merchant_owner", "merchant_staff", "platform_admin"}
 
 
@@ -590,7 +598,10 @@ class Agent:
                     args = await self._enrich_add_to_cart(args, session)
                 data = _exec_session_tool(tool_name, args, session)
             elif meta.method == "VECTOR":
-                data = await self._exec_vector_tool(tool_name, args, session)
+                if tool_name == "search_external_stores":
+                    data = await self._exec_external_search(args, session)
+                else:
+                    data = await self._exec_vector_tool(tool_name, args, session)
             else:
                 # Apply default values from TOOL_PARAMETERS so omitted optional
                 # params (e.g. process_payment.provider) reach the backend.
@@ -805,6 +816,190 @@ class Agent:
             return {"items": [], "query": query, "count": 0, "sources": []}
         return {"items": docs, "query": query, "count": len(docs), "sources": [_kb_doc_to_source(d) for d in docs]}
 
+    async def _exec_external_search(self, args: dict[str, Any], session: Session) -> dict[str, Any]:
+        """Run the external web store search via the SearchPort.
+
+        Catalogue-first ordering and the location rule (design rule 13) are
+        enforced by the system prompt; here we just execute the search,
+        normalise results, create tracked referral rows via the backend
+        internal endpoint, and return directive-ready data.
+        """
+        import hashlib
+        import os
+        import secrets as _secrets
+
+        query = (args.get("query", "") or "").strip()
+        location = (args.get("location", "") or "").strip()
+        try:
+            limit = max(1, min(int(args.get("limit") or 5), 5))
+        except (TypeError, ValueError):
+            limit = 5
+
+        if not query:
+            return {"items": [], "error": "missing query"}
+        if not location:
+            # Rule 13: never guess — the prompt should have asked the user.
+            return {
+                "items": [],
+                "error": "location_required",
+                "message": "Please tell me which city or area to search in.",
+            }
+
+        # Choose the SearchPort: Serper in production, fake in tests.
+        # The fake is resolved via a module-level indirection so tests can
+        # monkeypatch `gateway.agent._fake_search_client`.
+        api_key = os.getenv("SEARCH_API_KEY", "")
+        provider = os.getenv("SEARCH_PROVIDER", "serper")
+        if api_key and provider == "serper":
+            from gateway.whatsapp.serper import SerperSearchClient
+
+            search_port = SerperSearchClient(api_key=api_key)
+        else:
+            search_port = _fake_search_client()
+
+        try:
+            resp = await search_port.search_shopping(
+                query=query, country="ng", location=location, limit=limit
+            )
+        except Exception as exc:
+            logger.exception("external search failed")
+            return {"items": [], "error": "search_failed", "message": str(exc)}
+        finally:
+            if hasattr(search_port, "close"):
+                try:
+                    await search_port.close()
+                except Exception:
+                    pass
+
+        results = resp.results
+        # Safety: dedupe by domain, cap at limit
+        seen: set[str] = set()
+        normalised: list[dict[str, Any]] = []
+        for r in results:
+            if r.store_domain in seen:
+                continue
+            seen.add(r.store_domain)
+            normalised.append(
+                {
+                    "store_name": r.store_name,
+                    "store_domain": r.store_domain,
+                    "product_title": r.product_title,
+                    "target_url": r.target_url,
+                    "price_text": r.price_text,
+                    "snippet": r.snippet,
+                }
+            )
+            if len(normalised) >= limit:
+                break
+
+        # Create tracked referral rows via the backend internal endpoint and
+        # replace target_url with the tracked /r/{code} link. Route through the
+        # injected backend client when it supports service-key headers (tests);
+        # otherwise fall back to a direct httpx POST.
+        wa_hash = ""
+        session_id = session.session_id
+        user_id = session.user_id
+        tracked: list[dict[str, Any]] = []
+        if normalised:
+            ref_payload = {
+                "referrals": [
+                    {
+                        "user_id": user_id,
+                        "wa_id_hash": wa_hash or None,
+                        "session_id": session_id,
+                        "correlation_id": session_id,
+                        "query_text": query[:255],
+                        "store_name": r["store_name"][:255],
+                        "store_domain": r["store_domain"][:255],
+                        "product_title": r["product_title"],
+                        "target_url": r["target_url"],
+                        "price_text": (r.get("price_text") or "")[:100] or None,
+                        "search_provider": resp.provider,
+                        "result_rank": i,
+                    }
+                    for i, r in enumerate(normalised)
+                ]
+            }
+            base = os.getenv("PUBLIC_REDIRECT_BASE_URL", "").rstrip("/")
+            svc_key = os.getenv("INTERNAL_SERVICE_KEY", "")
+            created = None
+            try:
+                client = getattr(self, "_client", None)
+                if client is not None and hasattr(client, "call"):
+                    created = await client.call(
+                        "POST",
+                        "/internal/external-referral/batch",
+                        json_body=ref_payload,
+                        headers={"X-Service-Key": svc_key},
+                    )
+                else:
+                    import httpx
+
+                    async with httpx.AsyncClient(timeout=10) as http:
+                        backend_base = os.getenv("BACKEND_API_URL", "http://localhost:8000")
+                        r_resp = await http.post(
+                            f"{backend_base}/api/v1/internal/external-referral/batch",
+                            json=ref_payload,
+                            headers={"X-Service-Key": svc_key},
+                        )
+                        if r_resp.status_code == 200:
+                            created = r_resp.json()
+            except Exception:
+                logger.exception("referral tracking failed; falling back to raw URLs")
+
+            if created:
+                for item, c in zip(normalised, created):
+                    short = c.get("short_code", "")
+                    tracked_url = c.get("tracked_url") or (
+                        f"{base}/r/{short}" if base else f"/r/{short}"
+                    )
+                    item["tracked_url"] = tracked_url
+                    tracked.append(item)
+            else:
+                tracked = normalised  # fall back to raw URLs
+
+        # Log the unmet request (catalogue miss) for demand analytics.
+        try:
+            svc_key = os.getenv("INTERNAL_SERVICE_KEY", "")
+            unmet_body = {
+                "user_id": user_id,
+                "wa_id_hash": wa_hash or None,
+                "session_id": session_id,
+                "query_text": query[:255],
+                "external_results_count": len(tracked),
+            }
+            client = getattr(self, "_client", None)
+            if client is not None and hasattr(client, "call"):
+                await client.call(
+                    "POST", "/internal/unmet-request",
+                    json_body=unmet_body,
+                    headers={"X-Service-Key": svc_key},
+                )
+            else:
+                import httpx
+
+                async with httpx.AsyncClient(timeout=5) as http:
+                    backend_base = os.getenv("BACKEND_API_URL", "http://localhost:8000")
+                    await http.post(
+                        f"{backend_base}/api/v1/internal/unmet-request",
+                        json=unmet_body,
+                        headers={"X-Service-Key": svc_key},
+                    )
+        except Exception:
+            logger.debug("unmet-request log failed (non-fatal)")
+
+        return {
+            "items": tracked,
+            "query": query,
+            "location": location,
+            "count": len(tracked),
+            "provider": resp.provider,
+            "disclosure": (
+                "These sellers are outside Markto — Markto's payment protection does "
+                "not apply. Check price and availability on the seller's site."
+            ),
+        }
+
     # ------------------------------------------------------------------ directives
 
     def _result_to_directive(self, tool_name: str, result: dict[str, Any], session_id: str) -> dict[str, Any] | None:
@@ -859,6 +1054,14 @@ class Agent:
                 }
             else:
                 raw_props = {"items": raw_props}
+        if tool_name == "search_external_stores" and isinstance(raw_props, dict):
+            # Normalise to the ExternalStoreResults directive prop shape.
+            raw_props = {
+                "results": raw_props.get("items", []),
+                "limit": len(raw_props.get("items", [])),
+                "disclosure": raw_props.get("disclosure")
+                or "These sellers are outside Markto — Markto's payment protection does not apply. Check price and availability on the seller's site.",
+            }
         props = _strip_sensitive(raw_props)
         if component == ComponentName.ProductGrid:
             # resolve_share_link returns {kind, store, products, ...} — map the
@@ -1075,6 +1278,18 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
     if tool_name == "get_fulfillment_status":
         status = data.get("status", "") if isinstance(data, dict) else ""
         return f"Fulfillment is {status}." if status else "Here's the fulfillment status."
+    if tool_name == "search_external_stores":
+        items = data.get("items", []) if isinstance(data, dict) else []
+        query = data.get("query", "") if isinstance(data, dict) else ""
+        if isinstance(items, list) and items:
+            return (
+                f"I couldn't find '{query}' on Markto, but here are {len(items)} other stores "
+                "selling it. Note: these sellers are outside Markto, so Markto's payment "
+                "protection does not apply — check price and availability on the seller's site."
+            )
+        if data.get("error") == "location_required":
+            return "Which city or area should I search in?"
+        return "I couldn't find that on Markto or elsewhere right now — mind trying a different search?"
     return None
 
 

@@ -818,6 +818,15 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "properties": {"merchant_id": {"type": "string", "description": "The merchant id."}},
         "required": ["merchant_id"],
     },
+    "search_external_stores": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "The product name or description the user is looking for (e.g. 'iPhone 15 Pro Max 256GB')."},
+            "location": {"type": "string", "description": "REQUIRED — the city or area to search in. Must come from the user's own words or an agreed saved value; never guess it. If unknown, ask the user first."},
+            "limit": {"type": "integer", "description": "Maximum number of external results to return (max 5).", "default": 5},
+        },
+        "required": ["query", "location"],
+    },
 }
 
 

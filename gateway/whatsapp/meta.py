@@ -52,7 +52,7 @@ class MetaWhatsAppClient(WhatsAppPort):
     def _messages_url(self) -> str:
         return f"{self._base}/{self._phone_number_id}/messages"
 
-    async def _post_message(self, payload: dict[str, Any]) -> str:
+    async def _post_message(self, payload: dict[str, Any]) -> str | None:
         payload = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
@@ -61,8 +61,10 @@ class MetaWhatsAppClient(WhatsAppPort):
         resp = await self._client.post(self._messages_url(), json=payload)
         if resp.status_code >= 300:
             # Never log the token; the response body may echo request fields.
+            # Return None instead of raising so provider failures never crash
+            # the webhook handler — the adapter always returns 200 to Meta.
             logger.error("WA send failed: %s %s", resp.status_code, resp.text[:300])
-            raise RuntimeError(f"WhatsApp send failed with status {resp.status_code}")
+            return None
         data = resp.json()
         return (data.get("messages") or [{}])[0].get("id", "")
 

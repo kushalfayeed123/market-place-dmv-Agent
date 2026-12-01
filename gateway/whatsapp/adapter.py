@@ -14,17 +14,12 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import PlainTextResponse, Response
 
 from .meta import MetaWhatsAppClient
-from .port import WhatsAppPort
-from .renderer import WhatsAppRenderer
-
 from .port import (
-    Button,
-    ListRow,
-    ListSection,
     SentMessage,
     WhatsAppPort,
     truncate_text,
 )
+from .renderer import WhatsAppRenderer
 
 logger = logging.getLogger("gateway.whatsapp.adapter")
 
@@ -48,6 +43,19 @@ def _lock_key(wa_id: str) -> str:
     return f"wa:lock:{hashlib.sha256(wa_id.encode()).hexdigest()[:16]}"
 
 
+def _normalize_wa_id(wa_id: str | None) -> str | None:
+    """Strip a leading '+' and whitespace from a WhatsApp ID.
+
+    Meta's outbound Send Message API requires phone numbers in international
+    format *without* a leading '+' (e.g. '2348162517211'). Inbound webhook
+    payloads may carry the '+' prefix, so we normalize before using the ID as
+    a 'to' recipient.
+    """
+    if wa_id is None:
+        return None
+    return wa_id.strip().lstrip("+")
+
+
 # ---------------------------------------------------------------------------
 # Renderer — turn agent events into WhatsApp messages
 # ---------------------------------------------------------------------------
@@ -58,6 +66,19 @@ def _render_text(body: str) -> SentMessage:
 
 def _render_echo(body: str) -> SentMessage:
     return SentMessage(to="", kind="text", body=f"Echo: {truncate_text(body)}")
+
+
+async def _safe_send_text(port: Any, to: str, body: str) -> None:
+    """Send a WhatsApp text message, swallowing provider errors.
+
+    Meta API failures (bad token, invalid phone number, rate limits, etc.)
+    must never crash the webhook. We log the error and always return 200 to
+    Meta so it stops redelivering the webhook.
+    """
+    try:
+        await port.send_text(to=to, body=body)
+    except Exception as exc:  # provider errors, network issues, etc.
+        logger.warning("WhatsApp send_text failed to %s: %r", to, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -175,9 +196,9 @@ class WhatsAppAdapter:
 
         msg = messages[0]
         msg_id = msg.get("id")
-        msg_type = msg.get("type")
-        wa_id = msg.get("from")
-        timestamp = msg.get("timestamp")
+        msg.get("type")
+        wa_id = _normalize_wa_id(msg.get("from"))
+        msg.get("timestamp")
 
         if not msg_id or not wa_id:
             return Response(status_code=200)
@@ -217,7 +238,9 @@ class WhatsAppAdapter:
                 identity = await self._lookup_identity(wa_id)
                 if identity and identity.get("found"):
                     if identity.get("opted_out"):
-                        await self.port.send_text(to=wa_id, body="You have opted out. Reply START to re-enable notifications.")
+                        await _safe_send_text(
+                            self.port, wa_id, "You have opted out. Reply START to re-enable notifications."
+                        )
                         return Response(status_code=200)
                     token_info = await self._mint_session_token(wa_id)
                     if token_info:
@@ -234,10 +257,11 @@ class WhatsAppAdapter:
             if self.config.get("whatsapp_echo_mode"):
                 body = msg.get("text", {}).get("body", "")
                 if body:
-                    await self.port.send_text(to=wa_id, body=f"Echo: {body}")
+                    await _safe_send_text(self.port, wa_id, f"Echo: {body}")
                 return Response(status_code=200)
 
             # ── 6. Onboarding state machine ──
+            confirmed_token = None
             onboarding = session.pending_confirmation
             if onboarding and onboarding.get("step") and not confirmed_token:
                 # User is in the middle of onboarding; only accept yes/no/change/skip/start_over
@@ -247,22 +271,22 @@ class WhatsAppAdapter:
                     # Confirm the pending field
                     if pending_step == "confirm":
                         # User confirmed — move to next state or create account
-                        await self._finish_onboarding(session, wa_id, port, config)
+                        await self._finish_onboarding(session, wa_id, self.port, self.config)
                         return Response(status_code=200)
                     # Any other yes during confirmation just re-asks
-                    await self.port.send_text(to=wa_id, body="I didn't understand — please answer yes or no.")
+                    await _safe_send_text(self.port, wa_id, "I didn't understand — please answer yes or no.")
                     return Response(status_code=200)
                 elif user_text in ("no", "n"):
                     # Reject the pending field, go back a step or restart
                     if pending_step == "confirm":
-                        await self.port.send_text(to=wa_id, body="OK, let's start over. Should I use your WhatsApp profile name?")
+                        await _safe_send_text(self.port, wa_id, "OK, let's start over. Should I use your WhatsApp profile name?")
                         session.pending_confirmation = {"step": "ask_name", "wa_id": wa_id}
                     else:
                         # Go back one step
                         steps = {"ask_name": "ask_role", "ask_email": "ask_name", "verify_email": "ask_email", "confirm": "ask_email"}
                         new_step = steps.get(pending_step, "ask_role")
                         session.pending_confirmation = {"step": new_step, "wa_id": wa_id}
-                        await self.port.send_text(to=wa_id, body=f"Let's go back. {self._ask_question(new_step, wa_id)}")
+                        await _safe_send_text(self.port, wa_id, f"Let's go back. {self._ask_question(new_step, wa_id)}")
                     return Response(status_code=200)
                 elif user_text.startswith("change "):
                     # User wants to change a field — extract the field and new value
@@ -271,28 +295,28 @@ class WhatsAppAdapter:
                         field, value = parts[1], parts[2]
                         # Store the new value in the draft and re-ask
                         session.pending_confirmation = dict(onboarding, **{field: value})
-                        await self.port.send_text(to=wa_id, body=f"Got it — I've noted {field} = {value}. {self._ask_question(onboarding['step'], wa_id)}")
+                        await _safe_send_text(self.port, wa_id, f"Got it — I've noted {field} = {value}. {self._ask_question(onboarding['step'], wa_id)}")
                     else:
-                        await self.port.send_text(to=wa_id, body="Please say 'change <field> <value>'.")
+                        await _safe_send_text(self.port, wa_id, "Please say 'change <field> <value>'.")
                     return Response(status_code=200)
                 elif user_text == "skip":
                     # Skip optional field, move on
                     steps = {"ask_name": "ask_email", "ask_email": "verify_email", "verify_email": "confirm", "confirm": "create"}
                     new_step = steps.get(pending_step, "create")
                     session.pending_confirmation = {"step": new_step, "wa_id": wa_id}
-                    await self.port.send_text(to=wa_id, body=f"Skipped. {self._ask_question(new_step, wa_id)}")
+                    await _safe_send_text(self.port, wa_id, f"Skipped. {self._ask_question(new_step, wa_id)}")
                     return Response(status_code=200)
                 elif user_text == "start over":
                     session.pending_confirmation = {"step": "ask_role", "wa_id": wa_id}
-                    await self.port.send_text(to=wa_id, body="Starting over. First, what is your role? (buyer or merchant)")
+                    await _safe_send_text(self.port, wa_id, "Starting over. First, what is your role? (buyer or merchant)")
                     return Response(status_code=200)
                 else:
-                    await self.port.send_text(to=wa_id, body="Please answer yes, no, start over, skip, or change <field> <value>.")
+                    await _safe_send_text(self.port, wa_id, "Please answer yes, no, start over, skip, or change <field> <value>.")
                     return Response(status_code=200)
 
             # ── 6. Agent turn ──
             if not user_message.strip():
-                await self.port.send_text(to=wa_id, body="I didn't catch that.")
+                await _safe_send_text(self.port, wa_id, "I didn't catch that.")
                 return Response(status_code=200)
 
             # Collect events from the agent turn.
@@ -310,14 +334,29 @@ class WhatsAppAdapter:
             for ev in events:
                 etype = ev.get("type")
                 if etype == "text":
-                    await self.port.send_text(to=wa_id, body=truncate_text(ev.get("content", "")))
+                    await _safe_send_text(
+                        self.port,
+                        wa_id,
+                        truncate_text(ev.get("content", "")),
+                    )
                 elif etype == "ui_directive":
                     directive = ev.get("directive", {})
                     comp = directive.get("component", "")
                     props = directive.get("props", {}) or {}
-                    await renderer.render_and_send(component=comp, props=props, to=wa_id)
+                    try:
+                        await renderer.render_and_send(component=comp, props=props, to=wa_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "WhatsApp renderer failed for component %s: %r",
+                            comp,
+                            exc,
+                        )
                 elif etype == "error":
-                    await self.port.send_text(to=wa_id, body=truncate_text(ev.get("error", "Something went wrong.")))
+                    await _safe_send_text(
+                        self.port,
+                        wa_id,
+                        truncate_text(ev.get("error", "Something went wrong.")),
+                    )
 
         finally:
             # Release the lock only if we still hold it.
@@ -413,7 +452,7 @@ class WhatsAppAdapter:
     async def _start_onboarding(self, session, wa_id: str, port: WhatsAppPort, config: dict) -> Response:
         """Entry point: begin onboarding for an unknown wa_id."""
         session.pending_confirmation = {"step": "ask_role", "wa_id": wa_id}
-        await port.send_text(to=wa_id, body=self._ask_question("ask_role", wa_id))
+        await _safe_send_text(port, wa_id, self._ask_question("ask_role", wa_id))
         return Response(status_code=200)
 
     async def _finish_onboarding(self, session, wa_id: str, port: WhatsAppPort, config: dict) -> None:
@@ -430,7 +469,7 @@ class WhatsAppAdapter:
         }
         reg = await self._backend_internal("/internal/whatsapp/register", payload)
         if reg is None:
-            await port.send_text(to=wa_id, body="Sorry, I couldn't create your account right now. Please try again later.")
+            await _safe_send_text(port, wa_id, "Sorry, I couldn't create your account right now. Please try again later.")
             return
         tok = await self._mint_session_token(wa_id)
         if tok:
@@ -439,7 +478,7 @@ class WhatsAppAdapter:
             session.role = tok["role"]
         else:
             session.user_id = reg.get("user_id")
-        await port.send_text(to=wa_id, body="Your account has been created! You can now browse and shop.")
+        await _safe_send_text(port, wa_id, "Your account has been created! You can now browse and shop.")
         session.pending_confirmation = None
 
     # ------------------------------------------------------------------
