@@ -7,6 +7,7 @@ API. All results are normalised and the caller filters them for safety.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 from urllib.parse import urlparse
@@ -20,14 +21,96 @@ logger = logging.getLogger("gateway.whatsapp.serper")
 SERPER_API_BASE = "https://google.serper.dev"
 
 # Domain denylist — never show results from these (security req 13).
+# Social platforms and search engines are excluded: they are not stores and
+# their pages are mostly UGC, not a business the buyer can order from.
 DENYLIST_DOMAINS: frozenset[str] = frozenset({
     "facebook.com", "instagram.com", "twitter.com", "x.com", "tiktok.com",
-    "whatsapp.com", "meta.com",  # social — not stores
-    "google.com", "bing.com", "yahoo.com",  # search engines themselves
+    "whatsapp.com", "meta.com",
+    "google.com", "bing.com", "yahoo.com",
     "wikipedia.org",
     "localhost", "127.0.0.1", "0.0.0.0",
     "example.com", "test.com",
 })
+
+# Query templates tried in order when the shopping endpoint comes back empty.
+# The first is the raw query; the others add buying intent + location so the
+# general web endpoint surfaces actual stores (Google ranks social/UGC highly
+# for raw product queries, which the denylist then removes).
+WEB_FALLBACK_TEMPLATES: tuple[str, ...] = (
+    "{query} {location} Nigeria buy price store",
+    "buy {query} in {location} Plateau state",
+    "{query} {location} Nigeria restaurant food delivery",
+    "best {query} shops in {location} Nigeria",
+)
+
+# Map of major Nigerian city (lowercased) -> state/territory, used to build a
+# precise geolocation string ("Jos, Plateau State, Nigeria") for the provider
+# and to post-filter results so stores OUTSIDE the requested city are dropped.
+NIGERIAN_CITY_STATE: dict[str, str] = {
+    "lagos": "Lagos State",
+    "abuja": "Federal Capital Territory",
+    "jos": "Plateau State",
+    "ibadan": "Oyo State",
+    "kano": "Kano State",
+    "port harcourt": "Rivers State",
+    "ph": "Rivers State",
+    "enugu": "Enugu State",
+    "benin city": "Edo State",
+    "benin": "Edo State",
+    "onitsha": "Anambra State",
+    "warri": "Delta State",
+    "ilorin": "Kwara State",
+    "kaduna": "Kaduna State",
+    "zaria": "Kaduna State",
+    "owerri": "Imo State",
+    "calabar": "Cross River State",
+    "aba": "Abia State",
+    "bauchi": "Bauchi State",
+    "maiduguri": "Borno State",
+    "yola": "Adamawa State",
+    "sokoto": "Sokoto State",
+    "ife": "Oyo State",
+    "owerri": "Imo State",
+    "asaba": "Delta State",
+    "awka": "Anambra State",
+    "osogbo": "Osun State",
+    "akure": "Ondo State",
+    "ado ekiti": "Ekiti State",
+    "minna": "Niger State",
+    "lafia": "Nasarawa State",
+    "makurdi": "Benue State",
+    "jalingo": "Taraba State",
+    "gombe": "Gombe State",
+    "damaturu": "Yobe State",
+    "uyo": "Akwa Ibom State",
+    "portharcourt": "Rivers State",
+}
+
+# All known city names — used to detect results that mention a DIFFERENT city
+# than the one requested (a strong signal the store is outside the location).
+ALL_KNOWN_CITIES: frozenset[str] = frozenset(NIGERIAN_CITY_STATE.keys())
+
+
+def normalise_location(location: str) -> str:
+    """Return a provider-precise geolocation string like 'Jos, Plateau State, Nigeria'.
+
+    Falls back to '<city>, Nigeria' for unknown cities. Never guesses — this
+    only enriches the string the USER gave us.
+    """
+    city = location.strip().lower().rstrip(",.")
+    # strip a trailing "nigeria" if present
+    if city.endswith(" nigeria"):
+        city = city[: -len(" nigeria")].strip()
+    state = NIGERIAN_CITY_STATE.get(city)
+    original = location.strip().rstrip(",.")
+    if state and state.lower() not in city:
+        return f"{original}, {state}, Nigeria"
+    return f"{original}, Nigeria"
+
+
+def _location_city_token(location: str) -> str:
+    """The bare city token used for mention-matching, e.g. 'jos'."""
+    return location.strip().lower().rstrip(",.").split(",")[0].strip()
 
 # Prohibited categories — refuse to search for these.
 PROHIBITED_CATEGORIES: tuple[str, ...] = (
@@ -103,17 +186,33 @@ class SerperSearchClient(SearchPort):
         await self._client.aclose()
 
     async def _post(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Log the outgoing request (redact the API key) so we can see what was sent.
+        safe_payload = {**payload, "q": payload.get("q", "")}
+        logger.info(
+            "SERPER REQUEST endpoint=%s payload=%s",
+            endpoint,
+            json.dumps(safe_payload),
+        )
         resp = await self._client.post(endpoint, json=payload)
+        body_text = resp.text[:2000] if resp.text else ""
+        logger.info(
+            "SERPER RESPONSE endpoint=%s status=%s body=%s",
+            endpoint,
+            resp.status_code,
+            body_text,
+        )
         if resp.status_code == 401:
             raise RuntimeError("Serper API key invalid")
         if resp.status_code >= 400:
-            raise RuntimeError(f"Serper returned {resp.status_code}")
+            raise RuntimeError(f"Serper returned {resp.status_code}: {body_text[:200]}")
         return resp.json()
 
     def _build_payload(self, query: str, country: str, location: str, limit: int) -> dict[str, Any]:
         payload: dict[str, Any] = {"q": query, "gl": country, "num": min(limit, 20)}
         if location:
-            payload["location"] = location
+            # Use the provider-precise geolocation string so Google geotargets
+            # the search to the actual city, not just the country.
+            payload["location"] = normalise_location(location)
         return payload
 
     async def search_web(self, query: str, *, country: str = "ng", location: str = "", limit: int = 10) -> SearchResponse:
@@ -121,7 +220,14 @@ class SerperSearchClient(SearchPort):
             logger.warning("Blocked prohibited query: %r", query)
             return SearchResponse(results=[], provider="serper", raw_count=0)
         data = await self._post("/search", self._build_payload(query, country, location, limit))
-        items = data.get("organic", []) or []
+        # Collect from every result bucket Serper returns: organic, plus
+        # shopping/news/places when present (social platforms are filtered
+        # later by the denylist).
+        items = []
+        for key in ("organic", "shopping", "news", "places", "images"):
+            bucket = data.get(key)
+            if isinstance(bucket, list):
+                items.extend(bucket)
         results: list[ExternalResult] = []
         seen_domains: set[str] = set()
         for rank, item in enumerate(items):
@@ -141,8 +247,12 @@ class SerperSearchClient(SearchPort):
             logger.warning("Blocked prohibited query: %r", query)
             return SearchResponse(results=[], provider="serper", raw_count=0)
         data = await self._post("/shopping", self._build_payload(query, country, location, limit))
-        # Shopping response shape: {"shopping": [...]} or {"organic": [...]}
-        items = data.get("shopping", []) or data.get("organic", []) or []
+        # Shopping response shape: {"shopping": [...]} plus any other buckets.
+        items = []
+        for key in ("shopping", "organic", "places", "news"):
+            bucket = data.get(key)
+            if isinstance(bucket, list):
+                items.extend(bucket)
         results: list[ExternalResult] = []
         seen_domains: set[str] = set()
         for rank, item in enumerate(items):

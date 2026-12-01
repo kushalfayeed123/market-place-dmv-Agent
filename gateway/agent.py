@@ -276,6 +276,87 @@ class Agent:
                     return
 
                 if tool_calls_this_stream and tool_results:
+                    # Catalogue-miss auto-follow-up: if a search tool returned
+                    # zero products and flagged catalogue_miss, automatically call
+                    # search_external_stores with the original query. Location comes
+                    # from the session slot; if empty we inject a synthetic tool
+                    # result telling the model to ask the user for a city first.
+                    miss = None
+                    for r in tool_results:
+                        try:
+                            body = json.loads(r.get("content", "{}"))
+                            data = body.get("data", {}) if isinstance(body, dict) else {}
+                            if isinstance(data, dict) and data.get("catalogue_miss"):
+                                miss = data
+                                break
+                        except Exception:
+                            continue
+                    if miss is not None:
+                        q = miss.get("catalogue_miss_query", "")
+                        loc = miss.get("catalogue_miss_location", "") or (session.search_location or "")
+                        if q and loc:
+                            # Inject the external search as the next tool call.
+                            ext_call = {
+                                "id": f"auto-ext-{turn_id}-{iteration}",
+                                "type": "function",
+                                "function": {
+                                    "name": "search_external_stores",
+                                    "arguments": json.dumps({"query": q, "location": loc, "limit": 5}),
+                                },
+                            }
+                            tool_calls_this_stream = [ext_call]
+                            messages.append({
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [ext_call],
+                            })
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": ext_call["id"],
+                                "content": json.dumps({
+                                    "status": "pending",
+                                    "note": "catalogue miss — searching external stores",
+                                }),
+                            })
+                            # Execute the external search now and feed its result.
+                            ext_result = await self._execute_tool(
+                                "search_external_stores",
+                                {"query": q, "location": loc, "limit": 5},
+                                session, turn_id,
+                            )
+                            tool_results.append({
+                                "tool_call_id": ext_call["id"],
+                                "status": ext_result.get("status", "success"),
+                                "content": json.dumps({
+                                    "status": ext_result.get("status", "success"),
+                                    "tool_name": "search_external_stores",
+                                    "data": llm_view(_strip_sensitive(ext_result.get("data", {}))),
+                                }),
+                            })
+                            # Render the directive for the external results.
+                            d = self._result_to_directive("search_external_stores", ext_result, session_id)
+                            if d:
+                                yield {"type": "ui_directive", "directive": d}
+                            ts = _result_to_text("search_external_stores", ext_result)
+                            if ts:
+                                yield {"type": "text", "content": ts, "origin": "tool"}
+                            continue
+                        elif q and not loc:
+                            # No location: tell the model to ask the user.
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_calls_this_stream[0].get("id", ""),
+                                "content": json.dumps({
+                                    "status": "catalogue_miss_no_location",
+                                    "instruction": (
+                                        f"The catalogue has no match for '{q}'. Before searching external "
+                                        "stores you MUST ask the user: 'Which city or area should I look in?' "
+                                        "Do not call search_external_stores without a location."
+                                    ),
+                                }),
+                            })
+                            continue
+
                     if over_limit:
                         # The loop budget is spent: stop here, but only report an
                         # error if the turn produced nothing at all — otherwise the
@@ -809,6 +890,13 @@ class Agent:
                 if live["items"]:
                     live["strategy"] = "live_catalog:" + live["strategy"]
                     return live
+                # Catalogue miss: the system prompt mandates an external web
+                # search follow-up. We signal this so the turn loop calls
+                # search_external_stores next with the original query.
+                live["catalogue_miss"] = True
+                live["catalogue_miss_query"] = query
+                live["catalogue_miss_location"] = session.search_location or ""
+                return live
             except Exception:
                 logger.exception("live catalog fallback failed query=%r", query)
 
@@ -848,21 +936,52 @@ class Agent:
         # Choose the SearchPort: Serper in production, fake in tests.
         # The fake is resolved via a module-level indirection so tests can
         # monkeypatch `gateway.agent._fake_search_client`.
-        api_key = os.getenv("SEARCH_API_KEY", "")
-        provider = os.getenv("SEARCH_PROVIDER", "serper")
+        api_key = os.getenv("SEARCH_API_KEY", "").strip()
+        # Strip inline comments and whitespace from env values — .env files
+        # often have "KEY=value   # comment" which leaves the comment in the value.
+        provider = os.getenv("SEARCH_PROVIDER", "serper").split("#")[0].strip().lower()
+        search_enabled = os.getenv("EXTERNAL_SEARCH_ENABLED", "0").split("#")[0].strip().lower() in ("1", "true", "yes")
+        logger.info(
+            "EXTERNAL_SEARCH query=%r location=%r limit=%d provider=%s api_key_set=%s enabled=%s",
+            query, location, limit, provider, bool(api_key), search_enabled,
+        )
         if api_key and provider == "serper":
             from gateway.whatsapp.serper import SerperSearchClient
 
             search_port = SerperSearchClient(api_key=api_key)
         else:
+            logger.warning(
+                "EXTERNAL_SEARCH falling back to FAKE client (api_key_set=%s provider=%s) — results will be empty",
+                bool(api_key), provider,
+            )
             search_port = _fake_search_client()
 
         try:
+            # Shopping endpoint first (product pages with prices); if it
+            # returns nothing, fall back to the general web endpoint.
             resp = await search_port.search_shopping(
                 query=query, country="ng", location=location, limit=limit
             )
+            if not resp.results:
+                logger.info(
+                    "EXTERNAL_SEARCH shopping empty for %r in %r — trying general web search",
+                    query, location,
+                )
+                resp = await search_port.search_web(
+                    query=f"{query} {location} Nigeria buy price store",
+                    country="ng", location=location, limit=limit,
+                )
+            logger.info(
+                "EXTERNAL_SEARCH RESULT provider=%s raw_count=%d returned=%d query=%r location=%r",
+                resp.provider, resp.raw_count, len(resp.results), query, location,
+            )
+            for i, r in enumerate(resp.results):
+                logger.info(
+                    "EXTERNAL_SEARCH result[%d] domain=%s store=%s title=%r url=%s price=%s",
+                    i, r.store_domain, r.store_name, r.product_title, r.target_url, r.price_text,
+                )
         except Exception as exc:
-            logger.exception("external search failed")
+            logger.exception("EXTERNAL_SEARCH FAILED query=%r location=%r", query, location)
             return {"items": [], "error": "search_failed", "message": str(exc)}
         finally:
             if hasattr(search_port, "close"):

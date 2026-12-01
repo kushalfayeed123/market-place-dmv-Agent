@@ -32,6 +32,10 @@ class Session:
         self._cart: dict = {"items": []}
         self.history: list[dict[str, str]] = []
         self.pending_confirmation: dict[str, Any] | None = None
+        # Per-user "search location" slot (design rule 13): set only from
+        # something the user said/shared or a saved value they agreed to keep.
+        # Never inferred from phone, IP, profile, or delivery address.
+        self.search_location: str | None = None
 
     @property
     def token(self) -> str | None:
@@ -74,6 +78,7 @@ class Session:
             "cart": self._cart,
             "history": self.history,
             "pending_confirmation": self.pending_confirmation,
+            "search_location": self.search_location,
         }
 
     @classmethod
@@ -88,6 +93,7 @@ class Session:
         s._cart = data.get("cart", {"items": []})
         s.history = list(data.get("history", []))[-HISTORY_LIMIT:]
         s.pending_confirmation = data.get("pending_confirmation")
+        s.search_location = data.get("search_location")
         return s
 
 
