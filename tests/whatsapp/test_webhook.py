@@ -203,12 +203,18 @@ async def test_agent_turn_text_sent_when_known_identity():
 
 @pytest.mark.asyncio
 async def test_unknown_identity_starts_onboarding():
-    """Unknown wa_id -> onboarding state machine asks for role, no agent turn."""
+    """Unknown wa_id -> onboarding state machine asks for role, no agent turn.
+
+    Note: identity resolution goes through the injected backend_client.call;
+    FakeBackend(lookup_found=False) returns found=False so onboarding starts.
+    If a previous test polluted Redis, the session may already be authed —
+    use a fresh wa_id to be safe.
+    """
     redis_client = fakeredis.FakeRedis(decode_responses=True)
     port = FakeWhatsAppClient()
     backend = FakeBackend(lookup_found=False)
     app = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, backend=backend)
-    body = msg_payload(msg_id="m3", body="hello")
+    body = msg_payload(msg_id="m3-onboard", wa_id="2348000099999", body="hello")
     headers = {"Content-Type": "application/json", "X-Hub-Signature-256": sign(body)}
     async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         resp = await c.post("/webhooks/whatsapp", content=json.dumps(body).encode(), headers=headers)

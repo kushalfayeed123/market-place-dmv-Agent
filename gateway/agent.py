@@ -20,6 +20,7 @@ from gateway.session import Session
 from mcp_server.backend_client import BackendClient
 from mcp_server.guards import ConfirmationGate
 from schemas.components import ComponentName, UIDirective
+from schemas.external_referrals import ExternalStoreResults
 
 logger = logging.getLogger("gateway.agent")
 
@@ -991,25 +992,51 @@ class Agent:
                     pass
 
         results = resp.results
-        # Safety: dedupe by domain, cap at limit
+        # Dedupe by domain FIRST, then apply the location post-filter (the
+        # `local` flag Serper sets when the result mentions the requested city).
         seen: set[str] = set()
-        normalised: list[dict[str, Any]] = []
+        deduped: list = []
         for r in results:
             if r.store_domain in seen:
                 continue
             seen.add(r.store_domain)
-            normalised.append(
+            deduped.append(r)
+        # Keep only local results; if fewer than 2 local exist, fall back to
+        # keeping non-local too so the user still sees something.
+        local = [r for r in deduped if r.local]
+        non_local = [r for r in deduped if not r.local]
+        if len(local) < 2 and non_local:
+            local.extend(non_local[: len(non_local)])
+        results = local[:limit]
+        # Build directive props using only the (possibly filtered) results.
+        directive_props = ExternalStoreResults(
+            results=[
                 {
                     "store_name": r.store_name,
                     "store_domain": r.store_domain,
                     "product_title": r.product_title,
-                    "target_url": r.target_url,
                     "price_text": r.price_text,
                     "snippet": r.snippet,
+                    "local": r.local,
                 }
-            )
-            if len(normalised) >= limit:
-                break
+                for r in local
+            ],
+            limit=limit,
+            disclosure=(
+                "These sellers are outside Markto — Markto's payment protection does not apply. Check price and availability on the seller's site."
+            ),
+        )
+        # Build the response dict that the tool returns to the model.
+        response_results = [
+            {
+                "store_name": r.store_name,
+                "store_domain": r.store_domain,
+                "product_title": r.product_title,
+                "price_text": r.price_text,
+                "snippet": r.snippet,
+            }
+            for r in local
+        ]
 
         # Create tracked referral rows via the backend internal endpoint and
         # replace target_url with the tracked /r/{code} link. Route through the
@@ -1019,7 +1046,18 @@ class Agent:
         session_id = session.session_id
         user_id = session.user_id
         tracked: list[dict[str, Any]] = []
-        if normalised:
+        # Build the referral payload from the location-filtered `local` results.
+        ref_sources = [
+            {
+                "store_name": r.store_name,
+                "store_domain": r.store_domain,
+                "product_title": r.product_title,
+                "target_url": r.target_url,
+                "price_text": r.price_text,
+            }
+            for r in local
+        ]
+        if ref_sources:
             ref_payload = {
                 "referrals": [
                     {
@@ -1036,7 +1074,7 @@ class Agent:
                         "search_provider": resp.provider,
                         "result_rank": i,
                     }
-                    for i, r in enumerate(normalised)
+                    for i, r in enumerate(ref_sources)
                 ]
             }
             base = os.getenv("PUBLIC_REDIRECT_BASE_URL", "").rstrip("/")
@@ -1067,7 +1105,7 @@ class Agent:
                 logger.exception("referral tracking failed; falling back to raw URLs")
 
             if created:
-                for item, c in zip(normalised, created):
+                for item, c in zip(ref_sources, created):
                     short = c.get("short_code", "")
                     tracked_url = c.get("tracked_url") or (
                         f"{base}/r/{short}" if base else f"/r/{short}"
@@ -1075,7 +1113,7 @@ class Agent:
                     item["tracked_url"] = tracked_url
                     tracked.append(item)
             else:
-                tracked = normalised  # fall back to raw URLs
+                tracked = ref_sources  # fall back to raw URLs
 
         # Log the unmet request (catalogue miss) for demand analytics.
         try:
@@ -1117,6 +1155,8 @@ class Agent:
                 "These sellers are outside Markto — Markto's payment protection does "
                 "not apply. Check price and availability on the seller's site."
             ),
+            "results": response_results,
+            "limit": limit,
         }
 
     # ------------------------------------------------------------------ directives

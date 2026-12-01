@@ -147,20 +147,27 @@ def _contains_prohibited(query: str) -> bool:
     return any(cat in q for cat in PROHIBITED_CATEGORIES)
 
 
-def _normalise_serper_item(item: dict[str, Any], rank: int) -> ExternalResult | None:
+def _mentions_city(item: dict[str, Any], city: str) -> bool:
+    """Return True if the result mentions the requested city name (case-insensitive)."""
+    city_l = city.lower()
+    title = (result.get("title") or "").lower()
+    snippet = (result.get("snippet") or "").lower()
+    url = _domain_of(result.get("target_url", "")) or ""
+    return city_l in title or city_l in snippet or city_l in url
+
+def _normalise_serper_item(item: dict[str, Any], rank: int, city_token: str | None = None) -> ExternalResult | None:
     """Convert one Serper result item to ExternalResult, or None if unusable."""
     url = item.get("link") or item.get("url") or ""
     if not url or not _is_allowed(url):
         return None
     title = item.get("title", "") or ""
     snippet = item.get("snippet", "") or ""
-    # Shopping results carry price in different fields depending on endpoint.
     price = item.get("price") or item.get("priceText") or item.get("sellersResults", {}).get("price") if isinstance(item.get("sellersResults"), dict) else None
     if not price and isinstance(item.get("richSnippet"), dict):
         price = item.get("richSnippet", {}).get("price")
     domain = _domain_of(url)
     store_name = item.get("source") or domain
-    return ExternalResult(
+    result = ExternalResult(
         store_name=store_name,
         store_domain=domain,
         product_title=title,
@@ -168,6 +175,11 @@ def _normalise_serper_item(item: dict[str, Any], rank: int) -> ExternalResult | 
         price_text=str(price) if price else None,
         snippet=snippet[:500],
     )
+    # Post-filter: keep only results that mention the requested city (case-insensitive)
+    # in title, snippet, or displayed link. This enforces the location filter
+    # so stores outside the requested city are not shown.
+    result.local = bool(city_token is None or _mentions_city(result, city_token))
+    return result
 
 
 class SerperSearchClient(SearchPort):

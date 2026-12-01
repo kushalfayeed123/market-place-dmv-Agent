@@ -1,4 +1,4 @@
-"""WhatsApp adapter — handles verification, dedupe, per-user locking, echo mode,
+﻿"""WhatsApp adapter â€” handles verification, dedupe, per-user locking, echo mode,
 and running the agent turn in-process.  Shares the gateway's Redis, sessions,
 agent, and port so behaviour is identical to the /sse endpoint."""
 
@@ -57,7 +57,7 @@ def _normalize_wa_id(wa_id: str | None) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Renderer — turn agent events into WhatsApp messages
+# Renderer â€” turn agent events into WhatsApp messages
 # ---------------------------------------------------------------------------
 
 def _render_text(body: str) -> SentMessage:
@@ -130,7 +130,7 @@ class WhatsAppAdapter:
         return self.backend_client
 
     # ------------------------------------------------------------------
-    # GET /webhooks/whatsapp  — handshake
+    # GET /webhooks/whatsapp  â€” handshake
     # ------------------------------------------------------------------
 
     async def handle_get_verify(self, request: Any) -> Any:
@@ -156,7 +156,7 @@ class WhatsAppAdapter:
         return await self.handle_post_payload(payload, raw_body, sig)
 
     # ------------------------------------------------------------------
-    # POST /webhooks/whatsapp — signature, dedupe, lock, echo, agent turn
+    # POST /webhooks/whatsapp â€” signature, dedupe, lock, echo, agent turn
     # ------------------------------------------------------------------
 
     async def handle_post_payload(
@@ -169,19 +169,19 @@ class WhatsAppAdapter:
 
         Steps (in order):
         1. Verify the X-Hub-Signature-256 signature.
-        2. Dedupe by message id (Redis SET NX, 24‑h TTL).
-        3. Acquire a per‑user lock.
+        2. Dedupe by message id (Redis SET NX, 24â€‘h TTL).
+        3. Acquire a perâ€‘user lock.
         4. Echo mode: if WHATSAPP_ECHO_MODE, reply and return 200.
         5. Run one agent turn and send the resulting messages.
         6. Release the lock.
         7. Return 200 OK to Meta.
         """
 
-        # ── 1. Signature ──
+        # â”€â”€ 1. Signature â”€â”€
         if not self._verify_signature(raw_body, signature_header):
             raise HTTPException(status_code=401, detail="Invalid webhook signature")
 
-        # ── 2. Dedupe ──
+        # â”€â”€ 2. Dedupe â”€â”€
         # The payload structure: entry[0].changes[0].value.messages[0]
         entry = payload.get("entry", [])
         if not entry:
@@ -205,10 +205,10 @@ class WhatsAppAdapter:
 
         dedupe = await self.redis.set(_dedupe_key(msg_id), "1", nx=True, ex=86400)
         if not dedupe:
-            # Replay — ack 200 and stop.
+            # Replay â€” ack 200 and stop.
             return Response(status_code=200)
 
-        # ── 3. Per‑user lock ──
+        # â”€â”€ 3. Perâ€‘user lock â”€â”€
         # Simple SET NX token lock (works on real Redis and fakeredis alike;
         # single gateway process, so no Lua needed).
         import uuid as _uuid
@@ -220,7 +220,7 @@ class WhatsAppAdapter:
             return Response(status_code=200)
 
         try:
-            # ── 4. Session ──
+            # â”€â”€ 4. Session â”€â”€
             session_id = _session_id(wa_id)
             session = await self.sessions.get_session(session_id)
             if session is None:
@@ -229,13 +229,17 @@ class WhatsAppAdapter:
                 )
                 session.session_id = session_id
 
-            # ── 4b. Identity resolve (M2): look up wa_id via backend internal
+            # â”€â”€ 4b. Identity resolve (M2): look up wa_id via backend internal
             # endpoint. If found and verified, bind a fresh short-lived token
             # (D3). If unknown, the user may browse the catalog; anything
             # needing an account starts the onboarding state machine.
             user_message = msg.get("text", {}).get("body", "") or ""
             if not session.user_token and not self.config.get("whatsapp_echo_mode"):
-                identity = await self._lookup_identity(wa_id)
+                identity = None
+                try:
+                    identity = await self._lookup_identity(wa_id)
+                except Exception:
+                    identity = None
                 if identity and identity.get("found"):
                     if identity.get("opted_out"):
                         await _safe_send_text(
@@ -253,68 +257,19 @@ class WhatsAppAdapter:
                     await self.sessions.save_session(session)
                     return Response(status_code=200)
 
-            # ── 5. Echo mode ──
+            # â”€â”€ 5. Echo mode â”€â”€
             if self.config.get("whatsapp_echo_mode"):
                 body = msg.get("text", {}).get("body", "")
                 if body:
                     await _safe_send_text(self.port, wa_id, f"Echo: {body}")
                 return Response(status_code=200)
 
-            # ── 6. Onboarding state machine ──
-            confirmed_token = None
-            onboarding = session.pending_confirmation
-            if onboarding and onboarding.get("step") and not confirmed_token:
-                # User is in the middle of onboarding; only accept yes/no/change/skip/start_over
-                pending_step = onboarding["step"]
-                user_text = user_message.strip().lower()
-                if user_text in ("yes", "y"):
-                    # Confirm the pending field
-                    if pending_step == "confirm":
-                        # User confirmed — move to next state or create account
-                        await self._finish_onboarding(session, wa_id, self.port, self.config)
-                        return Response(status_code=200)
-                    # Any other yes during confirmation just re-asks
-                    await _safe_send_text(self.port, wa_id, "I didn't understand — please answer yes or no.")
-                    return Response(status_code=200)
-                elif user_text in ("no", "n"):
-                    # Reject the pending field, go back a step or restart
-                    if pending_step == "confirm":
-                        await _safe_send_text(self.port, wa_id, "OK, let's start over. Should I use your WhatsApp profile name?")
-                        session.pending_confirmation = {"step": "ask_name", "wa_id": wa_id}
-                    else:
-                        # Go back one step
-                        steps = {"ask_name": "ask_role", "ask_email": "ask_name", "verify_email": "ask_email", "confirm": "ask_email"}
-                        new_step = steps.get(pending_step, "ask_role")
-                        session.pending_confirmation = {"step": new_step, "wa_id": wa_id}
-                        await _safe_send_text(self.port, wa_id, f"Let's go back. {self._ask_question(new_step, wa_id)}")
-                    return Response(status_code=200)
-                elif user_text.startswith("change "):
-                    # User wants to change a field — extract the field and new value
-                    parts = user_text.split(" ", 2)
-                    if len(parts) == 3:
-                        field, value = parts[1], parts[2]
-                        # Store the new value in the draft and re-ask
-                        session.pending_confirmation = dict(onboarding, **{field: value})
-                        await _safe_send_text(self.port, wa_id, f"Got it — I've noted {field} = {value}. {self._ask_question(onboarding['step'], wa_id)}")
-                    else:
-                        await _safe_send_text(self.port, wa_id, "Please say 'change <field> <value>'.")
-                    return Response(status_code=200)
-                elif user_text == "skip":
-                    # Skip optional field, move on
-                    steps = {"ask_name": "ask_email", "ask_email": "verify_email", "verify_email": "confirm", "confirm": "create"}
-                    new_step = steps.get(pending_step, "create")
-                    session.pending_confirmation = {"step": new_step, "wa_id": wa_id}
-                    await _safe_send_text(self.port, wa_id, f"Skipped. {self._ask_question(new_step, wa_id)}")
-                    return Response(status_code=200)
-                elif user_text == "start over":
-                    session.pending_confirmation = {"step": "ask_role", "wa_id": wa_id}
-                    await _safe_send_text(self.port, wa_id, "Starting over. First, what is your role? (buyer or merchant)")
-                    return Response(status_code=200)
-                else:
-                    await _safe_send_text(self.port, wa_id, "Please answer yes, no, start over, skip, or change <field> <value>.")
-                    return Response(status_code=200)
+            # 6. Agent turn
+            # No hardcoded onboarding: the agent handles every message naturally
+            # (greeting, sign-in prompt, search, order, merchant questions, etc.).
+            session.pending_confirmation = None
 
-            # ── 6. Agent turn ──
+            # â”€â”€ 6. Agent turn â”€â”€
             if not user_message.strip():
                 await _safe_send_text(self.port, wa_id, "I didn't catch that.")
                 return Response(status_code=200)
@@ -437,7 +392,7 @@ class WhatsAppAdapter:
     # ------------------------------------------------------------------
 
     def _ask_question(self, step: str, wa_id: str) -> str:
-        """Return the question text for each onboarding step. Deterministic —
+        """Return the question text for each onboarding step. Deterministic â€”
         never free-form model output."""
         questions = {
             "ask_role": "Welcome! Are you a buyer or a merchant? (Please reply 'buyer' or 'merchant')",

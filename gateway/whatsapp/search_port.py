@@ -25,6 +25,8 @@ class ExternalResult:
     target_url: str  # must be http/https
     price_text: Optional[str] = None
     snippet: str = ""
+    # True when the result mentions the requested city (location post-filter).
+    local: bool = True
 
 
 @dataclass

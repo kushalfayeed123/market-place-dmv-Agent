@@ -93,6 +93,7 @@ async def test_catalogue_miss_triggers_external_search(monkeypatch):
             product_title="Rice and Beans",
             target_url="https://jumia.com.ng/rice",
             price_text="₦5,000",
+            local=True,
         )
     ]
     monkeypatch.setattr(

@@ -84,6 +84,7 @@ async def test_external_search_returns_tracked_results(monkeypatch):
             target_url="https://jumia.com.ng/flux",
             price_text="₦5,000,000",
             snippet="Great Scott!",
+            local=True,
         ),
         ExternalResult(
             store_name="Konga",
@@ -91,6 +92,7 @@ async def test_external_search_returns_tracked_results(monkeypatch):
             product_title="Flux Capacitor Deluxe",
             target_url="https://konga.com/flux",
             price_text=None,
+            local=True,
         ),
         # duplicate domain — should be deduped
         ExternalResult(
@@ -98,6 +100,7 @@ async def test_external_search_returns_tracked_results(monkeypatch):
             store_domain="jumia.com.ng",
             product_title="Another",
             target_url="https://jumia.com.ng/other",
+            local=True,
         ),
     ]
     monkeypatch.setattr(
@@ -131,6 +134,7 @@ async def test_external_search_directive_props(monkeypatch):
             store_domain="jumia.com.ng",
             product_title="Thing",
             target_url="https://jumia.com.ng/t",
+            local=True,
         )
     ]
     monkeypatch.setattr(
