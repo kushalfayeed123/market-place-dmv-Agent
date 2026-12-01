@@ -107,6 +107,59 @@ async def _safe_send_text(port: Any, to: str, body: str) -> None:
         logger.warning("WhatsApp send_text failed to %s: %r", to, exc)
 
 
+def _directive_to_text(component: str, props: dict) -> str:
+    """Fallback: render a directive's props as plain text when the interactive
+    renderer fails (e.g. Meta rejects a list).  Ensures the user always sees
+    the actual data — especially external store links."""
+    if component == "ExternalStoreResults":
+        results = props.get("results") or props.get("items") or []
+        if isinstance(results, list) and results:
+            lines = []
+            for i, r in enumerate(results[:5]):
+                if not isinstance(r, dict):
+                    continue
+                store = r.get("store_name", "")
+                title = r.get("product_title", "")
+                price = r.get("price_text", "")
+                url = r.get("tracked_url") or r.get("target_url", "")
+                line = f"{i + 1}. {store}: {title}"
+                if price:
+                    line += f" – {price}"
+                if url:
+                    line += f"\n   {url}"
+                lines.append(line)
+            disclaimer = props.get("disclosure", "")
+            if disclaimer:
+                lines.append(disclaimer)
+            return "\n".join(lines)
+        return ""
+    if component == "ProductGrid":
+        items = props.get("items") or props.get("products") or []
+        if isinstance(items, list) and items:
+            lines = []
+            for i, p in enumerate(items[:10]):
+                if not isinstance(p, dict):
+                    continue
+                nm = p.get("name") or p.get("title") or f"Product {i + 1}"
+                pr = p.get("price") if isinstance(p.get("price"), dict) else {}
+                pd = pr.get("display", "")
+                lines.append(f"{i + 1}. {nm}" + (f" — {pd}" if pd else ""))
+            return "\n".join(lines)
+        return ""
+    if component == "CartSummary":
+        items = props.get("items") or []
+        if isinstance(items, list) and items:
+            lines = []
+            for it in items:
+                if isinstance(it, dict):
+                    nm = it.get("product_name", "")
+                    qty = it.get("quantity", 1)
+                    lines.append(f"{nm} × {qty}")
+            return "\n".join(lines)
+        return "Your cart is empty."
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # Public adapter
 # ---------------------------------------------------------------------------
@@ -378,14 +431,43 @@ class WhatsAppAdapter:
         text_parts: list[str] = []
         sign_in_requested = False
         seen_text: set[str] = set()
+        # Track which search tools produced hits this turn so we can suppress
+        # any "no results" / "couldn't find" text that contradicts them.
+        hit_tools: set[str] = set()
+        for ev in events:
+            if ev.get("type") == "ui_directive":
+                d = ev.get("directive", {})
+                comp = d.get("component", "")
+                props = d.get("props", {}) or {}
+                if comp == "ProductGrid":
+                    items = props.get("items") or props.get("products") or []
+                    if isinstance(items, list) and items:
+                        hit_tools.add("search")
+                if comp == "ExternalStoreResults":
+                    rs = props.get("results") or props.get("items") or []
+                    if isinstance(rs, list) and rs:
+                        hit_tools.add("external")
+
+        def _is_miss(t: str) -> bool:
+            low = t.lower()
+            return any(p in low for p in (
+                "couldn't find", "no results", "no external results",
+                "nothing on markto", "no products found", "could not find",
+                "couldn't find any",
+            ))
+
         for ev in events:
             etype = ev.get("type")
             if etype == "text":
                 content = (ev.get("content", "") or "").strip()
-                # Skip empty and exact duplicates within this turn.
-                if content and content not in seen_text:
-                    seen_text.add(content)
-                    text_parts.append(content)
+                # Skip empty, exact duplicates within this turn, and any
+                # miss-claim text when a sibling directive had real hits.
+                if not content or content in seen_text:
+                    continue
+                if _is_miss(content) and hit_tools:
+                    continue
+                seen_text.add(content)
+                text_parts.append(content)
             elif etype == "ui_directive":
                 directive = ev.get("directive", {})
                 comp = directive.get("component", "")
@@ -402,6 +484,12 @@ class WhatsAppAdapter:
                         comp,
                         exc,
                     )
+                    # Fall back: render the directive props as plain text so
+                    # the user still sees the data (e.g. external store links).
+                    fallback = _directive_to_text(comp, props)
+                    if fallback and fallback not in seen_text:
+                        seen_text.add(fallback)
+                        text_parts.append(fallback)
             elif etype == "error":
                 msg = truncate_text(ev.get("error", "Something went wrong."))
                 if msg not in seen_text:

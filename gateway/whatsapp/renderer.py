@@ -104,6 +104,11 @@ def _render_product_grid(products: list[dict], show_more: bool = False) -> SentM
         show_text = "Show more" if show_more else "See more"
         rows.append(ListRow(id="show_more", title=show_text, description=""))
     total = len(products)
+    if total == 0:
+        # No products — don't send an empty list; return None-equivalent text
+        # so the caller (adapter) can skip sending entirely.  We return a text
+        # message with empty body; the adapter will skip empty bodies.
+        return SentMessage(to="", kind="text", body="")
     body = f"{total} product{'s' if total != 1 else ''} available:"
     if not rows:
         # Nothing renderable as a row (e.g. all KB docs without names) — fall
@@ -114,7 +119,7 @@ def _render_product_grid(products: list[dict], show_more: bool = False) -> SentM
             pr = p.get("price") if isinstance(p.get("price"), dict) else {}
             pd = pr.get("display") or ""
             lines.append(f"{i + 1}. {nm}" + (f" — {pd}" if pd else ""))
-        return SentMessage(to="", kind="text", body=truncate_text("\n".join(lines) or "Products available:"))
+        return SentMessage(to="", kind="text", body=truncate_text("\n".join(lines)))
     return SentMessage(
         to="",
         kind="list",
@@ -177,26 +182,32 @@ def _render_confirmation_dialog(title: str, message: str) -> SentMessage:
 
 
 def _render_external_store_results(results: list[dict]) -> SentMessage:
-    """Render ExternalStoreResults: up to 3 results + outside-Markto disclosure."""
+    """Render ExternalStoreResults: up to 3 results + outside-Markto disclosure.
+
+    Each result may carry a ``tracked_url`` (or ``target_url``) — if present,
+    the URL is included in the message body so the user can click it (WhatsApp
+    auto-detects URLs in text messages).  When no tracked_url is available the
+    store name and title are shown instead.
+    """
     rows: list[ListRow] = []
+    lines: list[str] = []
     for r in results[:3]:
         store = r.get("store_name", "")
         title = r.get("product_title", "")
         price = r.get("price_text")
+        tracked = r.get("tracked_url") or r.get("target_url")
         price_str = f" – {price}" if price else ""
-        rows.append(
-            ListRow(
-                id=r.get("short_code", ""),
-                title=f"{store}: {title}"[:MAX_ROW_TITLE],
-                description=price_str[:MAX_ROW_DESCRIPTION],
-            )
-        )
+        # Show the store + title; if a tracked URL exists, append it.
+        if tracked:
+            lines.append(f"{store}: {title} – {price} (link: {tracked})")
+        else:
+            lines.append(f"{store}: {title}" + (f" – {price}" if price else ""))
     disclaimer = "These sellers are outside Markto. Markto's payment protection does not apply. Check prices and availability on the seller's site."
     body = "External results:"
-    if not rows:
+    if not lines:
         body = "No external results found."
     else:
-        body = "\n".join(f"{i + 1}. {r.get('title', '')}" for i, r in enumerate(rows)) + f"\n{disclaimer}"
+        body = "\n".join(lines) + f"\n{disclaimer}"
     buttons = [
         Button(id="show_more", title="Show more"),
         Button(id="search_again", title="Search again"),
@@ -215,6 +226,7 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     # Extract common props
     text = props.get("text", "")
     items = props.get("items", [])
+    results = props.get("results", [])  # ExternalStoreResults uses `results`, not `items`
     product = props.get("product")
     product_id = props.get("product_id")
     provider = props.get("providers")
@@ -262,7 +274,7 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     if component == "ShareLink":
         return SentMessage(to="", kind="text", body=url or "Share link unavailable.")
     if component == "ExternalStoreResults":
-        return _render_external_store_results(items or [])
+        return _render_external_store_results(results or items or [])
     if component == "SignInPrompt":
         return SentMessage(to="", kind="text", body="Sign in to continue.")
     if component == "ErrorMessage":
@@ -309,4 +321,7 @@ class WhatsAppRenderer:
 
     async def render_and_send(self, component: str, props: dict[str, Any], to: str) -> None:
         msg = render_directive(component, props)
+        # Skip empty text bodies (e.g. empty ProductGrid) — nothing to show.
+        if msg.kind == "text" and not (msg.body or "").strip():
+            return
         await send_via_port(self.port, to, msg)

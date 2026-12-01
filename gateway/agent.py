@@ -1361,25 +1361,9 @@ class Agent:
         if len(local) < 2 and non_local:
             local.extend(non_local[: len(non_local)])
         results = local[:limit]
-        # Build directive props using only the (possibly filtered) results.
-        directive_props = ExternalStoreResults(
-            results=[
-                {
-                    "store_name": r.store_name,
-                    "store_domain": r.store_domain,
-                    "product_title": r.product_title,
-                    "price_text": r.price_text,
-                    "snippet": r.snippet,
-                    "local": r.local,
-                }
-                for r in local
-            ],
-            limit=limit,
-            disclosure=(
-                "These sellers are outside Markto — Markto's payment protection does not apply. Check price and availability on the seller's site."
-            ),
-        )
         # Build the response dict that the tool returns to the model.
+        # Each item carries target_url / tracked_url so the renderer can show
+        # a CLICKABLE link, exactly like the web does.
         response_results = [
             {
                 "store_name": r.store_name,
@@ -1387,6 +1371,9 @@ class Agent:
                 "product_title": r.product_title,
                 "price_text": r.price_text,
                 "snippet": r.snippet,
+                "target_url": r.target_url,
+                "tracked_url": None,  # filled in after referral creation
+                "local": r.local,
             }
             for r in local
         ]
@@ -1407,6 +1394,7 @@ class Agent:
                 "product_title": r.product_title,
                 "target_url": r.target_url,
                 "price_text": r.price_text,
+                "tracked_url": None,
             }
             for r in local
         ]
@@ -1467,6 +1455,11 @@ class Agent:
                     tracked.append(item)
             else:
                 tracked = ref_sources  # fall back to raw URLs
+
+            # Propagate tracked_url into the model-facing response_results so
+            # the directive props carry clickable links too.
+            for rr, src in zip(response_results, ref_sources):
+                rr["tracked_url"] = src.get("tracked_url") or src.get("target_url")
 
         # Log the unmet request (catalogue miss) for demand analytics.
         try:
