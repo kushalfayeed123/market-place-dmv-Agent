@@ -694,6 +694,26 @@ def create_app() -> FastAPI:
             sig = request.headers.get("X-Hub-Signature-256")
             return await adapter.handle_post_payload(payload, raw_body, sig)
 
+        # Internal endpoint for the backend notification worker to send a
+        # WhatsApp message directly (e.g. order updates).  Guarded by the
+        # X-Service-Key header so only the backend can call it.
+        class _WaSendRequest(BaseModel):
+            wa_id: str = Field(..., description="Recipient WhatsApp ID (E.164 digits, no +)")
+            message: str = Field(..., description="Plain text message body")
+
+        @wa_router.post("/internal/whatsapp/send", include_in_schema=False)
+        async def wa_send(request: FastAPIRequest, body: _WaSendRequest):
+            key = request.headers.get("X-Service-Key", "")
+            if key != config.get("internal_service_key") or not key:
+                raise HTTPException(401, "Invalid service key")
+            adapter = getattr(app.state, "whatsapp_adapter", None)
+            port = getattr(app.state, "whatsapp_port", None)
+            if port is None:
+                raise HTTPException(503, "WhatsApp channel not initialised")
+            wa_id = body.wa_id.strip().lstrip("+")
+            await port.send_text(to=wa_id, body=body.message[:4096])
+            return {"status": "sent", "wa_id": wa_id}
+
         app.include_router(wa_router)
         logger.info("WhatsApp channel routes registered (provider=%s, echo=%s) — adapter built at startup", config["wa_provider"], config["whatsapp_echo_mode"])
 
