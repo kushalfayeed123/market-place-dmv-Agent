@@ -297,7 +297,13 @@ async def search_catalog(
     candidates: list[dict[str, Any]] = []
     strategy = "browse"
 
-    if tokens:
+    if category_id and not tokens:
+        # Category browse: return all active products in the category without
+        # lexical filtering — the category itself is the filter.
+        raw = await paged({}, cfg.max_scan, "category_browse")
+        candidates = _dedupe([p for p in raw if keep(p)])
+        strategy = "category"
+    elif tokens:
         if await probe.supports(fetch_page):
             raw = await paged({"q": cleaned}, cfg.max_results * 2, "backend_q")
             candidates = _dedupe([p for p in raw if keep(p)])
@@ -305,14 +311,20 @@ async def search_catalog(
         if not candidates:
             raw = await paged({}, cfg.max_scan, "scan")
             pool = _dedupe([p for p in raw if keep(p)])
-            scored = [(lexical_score(tokens, p), p) for p in pool]
-            strong = [sp for sp in scored if sp[0][0] >= cfg.min_match]
-            strategy = "scan"
-            if not strong:
-                strong = [sp for sp in scored if sp[0][0] > 0]
-                strategy = "scan_partial"
-            strong.sort(key=lambda sp: sp[0], reverse=True)
-            candidates = [p for _, p in strong]
+            if category_id:
+                # When a category filter is present, the category is the primary
+                # signal — return all pool items without requiring lexical match.
+                candidates = pool
+                strategy = "category_scan"
+            else:
+                scored = [(lexical_score(tokens, p), p) for p in pool]
+                strong = [sp for sp in scored if sp[0][0] >= cfg.min_match]
+                strategy = "scan"
+                if not strong:
+                    strong = [sp for sp in scored if sp[0][0] > 0]
+                    strategy = "scan_partial"
+                strong.sort(key=lambda sp: sp[0], reverse=True)
+                candidates = [p for _, p in strong]
         else:
             ranked = sorted(((lexical_score(tokens, p), p) for p in candidates), key=lambda sp: sp[0], reverse=True)
             candidates = [p for _, p in ranked]

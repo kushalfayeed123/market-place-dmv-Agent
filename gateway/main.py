@@ -43,6 +43,15 @@ class SseRequest(BaseModel):
         None,
         description="The signed-in user's backend access token. 'Bearer <token>' and '<token>' are both accepted.",
     )
+    # Browser geolocation (web only): the frontend asks for permission via
+    # navigator.geolocation and forwards the resolved city/area name here so
+    # the agent can use it for external store searches without asking again.
+    # Rule 13: only ever set from an explicit user-permitted browser prompt or
+    # a typed/shared location — never inferred from IP/phone/profile.
+    location: str | None = Field(
+        None,
+        description="City/area the user explicitly allowed via browser geolocation or typed.",
+    )
 
 
 # ----------------------------------------------------------------------------- config
@@ -568,6 +577,12 @@ def create_app() -> FastAPI:
             elif session.user_token != user_token:  # newest token wins; a missing token means signed out
                 session.user_token = user_token
                 await resolve_identity(session)
+            # Web geolocation: the frontend asks the browser for permission and
+            # sends the resolved city/area.  Store it in the session so external
+            # store searches use it without asking again (rule 13: only from an
+            # explicit user-permitted prompt or typed/shared location).
+            if body.location and not session.search_location:
+                session.search_location = body.location.strip()[:100]
             agent = get_agent()
         except Exception:
             logger.exception("could not start a turn")
