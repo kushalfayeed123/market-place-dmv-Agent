@@ -1104,6 +1104,29 @@ class Agent:
                 logger.exception("live catalog browse failed query=%r", query)
 
         # ------------------------------------------------------------------
+        # 1b️⃣  Category‑matching — fetch all categories and check whether the
+        #     query (or any of its tokens) matches a category name/slug.  If so,
+        #     search products within that category FIRST so the user sees only
+        #     products that actually belong to the category they asked about.
+        # ------------------------------------------------------------------
+        if query and not _POLICY_QUERY.search(query) and tokens:
+            cat_match = await self._match_category(query, tokens, session)
+            if cat_match:
+                cat_id, cat_name = cat_match
+                try:
+                    live = await self._search_products(
+                        {"q": query, "category_id": cat_id, "limit": max(top_k * 2, 20)},
+                        session,
+                    )
+                    if live["items"]:
+                        live["strategy"] = f"category:{cat_name}"
+                        live["category_id"] = cat_id
+                        live["category_name"] = cat_name
+                        return live
+                except Exception:
+                    logger.exception("category-filtered product search failed query=%r", query)
+
+        # ------------------------------------------------------------------
         # 2️⃣  Full‑text search — look for product‑shaped docs in the KB first.
         # ------------------------------------------------------------------
         if query and not _POLICY_QUERY.search(query):
@@ -1176,6 +1199,61 @@ class Agent:
         if not docs:
             return {"items": [], "query": query, "count": 0, "sources": []}
         return {"items": docs, "query": query, "count": len(docs), "sources": [_kb_doc_to_source(d) for d in docs]}
+
+    # ------------------------------------------------------------------
+    # Category matching — check whether a query matches a category name/slug.
+    # ------------------------------------------------------------------
+    async def _match_category(
+        self, query: str, tokens: list[str], session: Session
+    ) -> tuple[str, str] | None:
+        """Check whether the query matches a category name/slug.
+
+        Fetches all categories from the live backend and returns
+        ``(category_id, category_name)`` for the best match, or ``None``.
+        """
+        try:
+            body = await self._client.call(
+                "GET", "/catalog/categories", token=None,
+                correlation_id=session.session_id,
+            )
+            items = body.get("items", body) if isinstance(body, dict) else body
+            if not isinstance(items, list):
+                return None
+            cats = [c for c in items if isinstance(c, dict)]
+        except Exception:
+            logger.exception("category fetch failed")
+            return None
+
+        q_low = query.lower()
+
+        def _norm(s: str) -> str:
+            s = (s or "").lower().strip()
+            if s.endswith("ies"):
+                s = s[:-3] + "y"
+            elif s.endswith("es"):
+                s = s[:-2]
+            elif s.endswith("s") and not s.endswith("ss"):
+                s = s[:-1]
+            return s
+
+        for c in cats:
+            name = (c.get("name") or "").lower()
+            slug = (c.get("slug") or "").lower().replace("-", " ").replace("_", " ")
+            if not name:
+                continue
+            name_norm = _norm(name)
+            slug_norm = _norm(slug)
+            for tok in [q_low] + tokens:
+                tok_norm = _norm(tok)
+                if tok_norm and (
+                    tok_norm == name_norm
+                    or tok_norm == slug_norm
+                    or (len(tok_norm) >= 3 and tok_norm in name_norm)
+                    or (len(name_norm) >= 3 and name_norm in tok_norm)
+                    or (len(tok_norm) >= 3 and tok_norm in slug_norm)
+                ):
+                    return str(c.get("id", "")), c.get("name", "")
+        return None
 
     # ------------------------------------------------------------------
     # Hydrate KB product documents into real product cards via the live catalog.

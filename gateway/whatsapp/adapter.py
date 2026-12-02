@@ -51,6 +51,10 @@ def _extract_user_message(msg: dict[str, Any]) -> str:
     Handles text, interactive button replies, and interactive list replies so
     tapping a product in a list or a "Checkout" button is understood as a real
     message instead of "I didn't catch that.".
+
+    Also handles location messages — extracts the place name if present, or
+    falls back to a generic "my current location" marker so the agent can use
+    the shared location without asking again.
     """
     mtype = msg.get("type", "")
     if mtype == "text":
@@ -63,6 +67,16 @@ def _extract_user_message(msg: dict[str, Any]) -> str:
         if itype == "list_reply":
             return (interactive.get("list_reply", {}).get("title", "") or "").strip()
         return ""
+    if mtype == "location":
+        loc = msg.get("location", {}) or {}
+        name = (loc.get("name") or "").strip()
+        address = (loc.get("address") or "").strip()
+        if name:
+            return name
+        if address:
+            return address
+        # No textual label — return a marker so the session slot gets set.
+        return "my current location"
     # image / audio / etc. with a caption
     caption = msg.get("caption") or msg.get(mtype, {}).get("caption") if isinstance(msg.get(mtype), dict) else msg.get("caption")
     return (caption or "").strip()
