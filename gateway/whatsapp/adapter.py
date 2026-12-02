@@ -396,6 +396,25 @@ class WhatsAppAdapter:
                 await self.sessions.save_session(session)
                 return Response(status_code=200)
 
+        # 6b. Confirmation reply handling: if the user replies "yes"/"confirm"
+        # to a pending tool confirmation (e.g. checkout), mint a one‑use
+        # confirmed token so the agent can execute the pending tool without
+        # re-showing the prompt (mirrors the web's Confirm button click).
+        confirmed_token = None
+        pending = session.pending_confirmation
+        if pending and isinstance(pending, dict) and not pending.get("step"):
+            low = (user_message or "").strip().lower()
+            if low in ("yes", "confirm", "proceed", "checkout", "sure", "ok"):
+                token = f"confirm-{session.turn_counter}-{wa_id}"
+                tool_name = pending.get("tool_name", "initiate_checkout")
+                try:
+                    await self.gate.store_token(
+                        session.session_id, session.turn_counter, tool_name, token
+                    )
+                except Exception as exc:
+                    logger.warning("store confirmed_token failed: %r", exc)
+                confirmed_token = token
+
         # 6. Agent turn
         if not user_message.strip():
             await _safe_send_text(self.port, wa_id, "I didn't catch that.")
@@ -414,7 +433,7 @@ class WhatsAppAdapter:
         async for ev in agent.run_turn(
             session=session,
             user_message=user_message,
-            confirmed_token=None,
+            confirmed_token=confirmed_token,
         ):
             events.append(ev)
         # Persist the session (cart, history, token) after EVERY turn so the

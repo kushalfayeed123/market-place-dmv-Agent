@@ -1131,7 +1131,10 @@ class Agent:
                 except Exception:
                     logger.exception("product doc hydration failed")
 
-            # No KB product hits (or hydration failed) — search the live catalog.
+            # Always attempt a live catalog search — even when KB had
+            # product hits (hydration may have failed) or only category docs.
+            # This ensures queries like "book" or "laptop" surface catalog
+            # items before falling through to external search.
             try:
                 live = await self._search_products({"q": query, "limit": top_k * 2}, session)
                 if live["items"]:
