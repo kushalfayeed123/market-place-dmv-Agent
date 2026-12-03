@@ -52,6 +52,10 @@ _ANON_SAFE = _phrases([
 ])
 
 # Financial, order and account actions: always require sign-in.
+# These are a SAFETY NET so that when the LLM classifier is unreachable or
+# misclassifies, obvious auth actions still trigger the sign-in gate.
+# The primary classification is done by the model; these keywords just
+# guarantee the gate fires for the most common cases.
 _AUTH_SPECIFIC = _phrases([
     "buy", "purchase", "checkout", "check out", "pay", "payment", "payments", "refund", "refunds", "payout",
     "payouts", "withdraw", "transfer money", "place an order", "place order", "my order", "my orders",
@@ -585,6 +589,11 @@ class Agent:
         return await self._classify_intent(message, session)
 
     async def _classify_intent(self, message: str, session: Session) -> tuple[str, float]:
+        """Classify via the model.  When the model call fails or returns an
+        unparseable response, fall back to a deterministic heuristic: if the
+        message contains any auth-action keyword, classify 'action' (so the
+        sign-in gate fires), otherwise 'info'.  This keeps the agent safe even
+        when the LLM is unreachable."""
         try:
             result = await asyncio.wait_for(
                 self._model.classify(
@@ -595,11 +604,15 @@ class Agent:
                 timeout=8.0,
             )
         except Exception as exc:  # a slow or failing classifier must never block a search
-            logger.warning("intent classification failed, defaulting to info: %r", exc)
-            return "info", 0.5
+            logger.warning("intent classification failed, using heuristic fallback: %r", exc)
+            return ("action", 0.5) if _requires_auth_action(message) else ("info", 0.5)
         if result.get("error"):
             self._debug.log_error(session.session_id, session.current_turn_id, "intent_classification_error", result["error"])
-        return result.get("intent", "info"), result.get("confidence", 0.5)
+            return ("action", 0.5) if _requires_auth_action(message) else ("info", 0.5)
+        intent = result.get("intent", "info")
+        if intent not in ("info", "action"):
+            intent = "info"
+        return intent, result.get("confidence", 0.5)
 
     # ------------------------------------------------------------------ events
 
