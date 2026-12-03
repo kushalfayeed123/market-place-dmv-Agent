@@ -550,17 +550,30 @@ class Agent:
         "Classify the user's message into exactly one of these intents:\n"
         "- 'info': The user is asking a question, browsing, searching, reading reviews, "
         "checking order status, or seeking information. No state will be modified.\n"
-        "- 'action': The user wants to perform an operation that modifies state: "
+            "- 'action': The user wants to perform an operation that modifies state or requires authentication: "
         "buying, checking out, paying, placing an order, purchasing, requesting a refund or payout, "
-        "creating/updating/deleting a resource, approving KYC, shipping, or fulfilling. "
+            "creating/updating/deleting a resource, approving KYC, shipping, fulfilling, "
+            "creating a store, opening a shop, signing in, logging in, registering, "
+            "creating an account, linking an account, becoming a merchant, starting to sell, "
+            "managing orders, viewing account details, changing profile settings.\n"
         "Adding items to the cart or changing the cart is NOT an action here.\n\n"
+            "Auth-related phrases that ALWAYS mean 'action': 'sign in', 'log in', 'login', "
+            "'create account', 'register', 'sign up', 'create a store', 'open a store', "
+            "'i want to sell', 'become a merchant', 'my orders', 'track order', 'cancel order', "
+            "'refund', 'payout', 'withdraw money', 'my balance', 'my profile', 'my account'.\n\n"
         "Be precise: if the user is merely asking *about* an action (e.g. 'how do I refund?') "
         "without requesting it, classify as 'info'.\n\n"
         "Respond with JSON only: {\"intent\": \"info\"|\"action\", \"confidence\": 0.0-1.0, \"reasoning\": \"brief explanation\"}"
     )
 
     async def _decide_intent(self, message: str, session: Session) -> tuple[str, float]:
-        """Signed-in users need no gate. Anonymous users: rules first, model only as a last resort."""
+        """Signed-in users need no gate. Anonymous users: deterministic rules for
+        latency-critical cases (cart, how-to, obvious searches), then the model
+        classifier for everything else.  Auth actions (buy/checkout/refund/orders/
+        account/store creation) are ALWAYS classified 'action' via the deterministic
+        _requires_auth_action check so the model can never misclassify them as 'info'
+        and skip the sign-in gate — the keyword list is a safety net, not the primary
+        mechanism."""
         if session.token:
             return "info", 1.0
         if _is_how_to_query(message) or _is_cart_operation(message):

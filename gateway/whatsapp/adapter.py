@@ -410,6 +410,13 @@ class WhatsAppAdapter:
                 await self.sessions.save_session(session)
                 return Response(status_code=200)
 
+        # 6a. Auth/account intent: the agent's model classifier detects auth
+        # phrases (sign in, log in, create account, open store, sell, etc.)
+        # and emits SignInPrompt, which the block below (after the agent turn)
+        # catches and routes to the onboarding state machine.  No hardcoded
+        # phrase list needed here — the model handles it, and any phrase the
+        # model recognises as auth will trigger the same flow.
+
         # 6b. Confirmation reply handling: if the user replies "yes"/"confirm"
         # to a pending tool confirmation (e.g. checkout), mint a one‑use
         # confirmed token so the agent can execute the pending tool without
