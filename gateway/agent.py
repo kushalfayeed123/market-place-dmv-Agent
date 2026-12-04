@@ -63,6 +63,14 @@ _AUTH_SPECIFIC = _phrases([
     "cancel my order", "cancel order", "order history", "my profile", "my account", "sign up", "register",
     "onboard", "approve", "reject", "kyc", "verify kyc", "review kyc", "fulfill", "fulfillment", "ledger",
     "payout account",
+    # Sign-in / account-linking / store-setup requests must ALWAYS fire the sign-in
+    # gate so the deterministic onboarding state machine takes over — otherwise the
+    # model improvises an out-of-order onboarding dialogue and calls authed tools.
+    "sign in", "sign me in", "signin", "log in", "log me in", "login", "am i logged in",
+    "link my account", "link account", "link my merchant", "link merchant", "link your account",
+    "connect my account", "connect account", "create an account", "create account", "create my account",
+    "open a store", "open my store", "create a store", "create my store", "start a store",
+    "my store", "my shop", "become a merchant", "i want to sell", "start selling", "sell on markto",
 ])
 # Generic verbs that are only admin actions when they are not about the cart.
 _AUTH_GENERIC = _phrases(["ship", "create", "update", "delete", "cancel"])
@@ -94,6 +102,31 @@ def _requires_auth_action(message: str) -> bool:
 
 def _is_how_to_query(message: str) -> bool:
     return message.lower().strip().startswith(_HOW_TO_PREFIXES)
+
+
+def _friendly_tool_error(error_kind: str) -> tuple[str, str]:
+    """Map a tool error kind to (user-facing text, model-facing text).
+
+    Raw backend error details (e.g. FastAPI's 401 "Could not validate credentials")
+    must never be shown to the user or fed back to the model verbatim — the model
+    tends to echo them into its reply and channels glue them onto the message.
+    """
+    if error_kind in ("unauthenticated", "permission_denied"):
+        return (
+            "You'll need to sign in to do that.",
+            "The user is not signed in, so this action is unavailable. Do NOT retry this "
+            "tool; sign-in is handled by a separate onboarding flow — just tell the user "
+            "to sign in.",
+        )
+    if error_kind == "backend_unreachable":
+        return (
+            "The marketplace service is not reachable right now — please try again in a moment.",
+            "The marketplace service is temporarily unreachable.",
+        )
+    return (
+        "That action hit a snag — please try again.",
+        "The last action failed temporarily.",
+    )
 
 
 # Questions a live catalog search cannot answer (they belong to the knowledge base).
@@ -670,7 +703,26 @@ class Agent:
                     executed_signatures.add(sig)
                 self._debug.log_tool_selected(session_id, turn_id, tool_name, _summarize_args(tool_args))
 
-                from mcp_server.tools_catalog import is_mutating_financial
+                from mcp_server.tools_catalog import BY_NAME, is_mutating_financial, tools_for_role
+
+                # Enforce the role allowlist server-side: the model may emit a tool
+                # that is not visible to this session's role (e.g. an anonymous
+                # session calling get_user_profile). Never forward such calls to
+                # the backend — they can only 401 and leak raw error text to users.
+                if tool_name not in BY_NAME or tool_name not in {t.name for t in tools_for_role(session.role)}:
+                    self._debug.log("tool.not_allowed", {"tool_name": tool_name}, session_id, turn_id)
+                    tool_results.append({
+                        "tool_call_id": tool_call_id,
+                        "status": "error",
+                        "content": json.dumps({
+                            "status": "error",
+                            "tool_name": tool_name,
+                            "error_kind": "not_allowed",
+                            "message": "This action isn't available in the current session.",
+                            "instruction": "Do NOT retry this tool. If it requires sign-in, the sign-in onboarding flow handles that — just tell the user to sign in.",
+                        }),
+                    })
+                    continue
 
                 if is_mutating_financial(tool_name) and confirmed_token:
                     tool_args["user_confirmed_token"] = confirmed_token
@@ -736,9 +788,14 @@ class Agent:
                         "content": json.dumps({"status": "confirmation_required", "message": result.get("message", "")}),
                     })
                 elif result.get("status") == "error":
-                    message = result.get("message", "An error occurred.")
-                    self._debug.log_error(session_id, turn_id, result.get("error_kind", "tool_error"), message)
-                    yield {"type": "error", "error": message}
+                    raw_message = result.get("message", "An error occurred.")
+                    kind = result.get("error_kind", "unknown")
+                    self._debug.log_error(session_id, turn_id, kind, raw_message)
+                    # Raw backend details (e.g. a 401 "Could not validate credentials")
+                    # must never reach the user or be echoed by the model — map to
+                    # friendly, kind-based text instead.
+                    user_text, model_text = _friendly_tool_error(kind)
+                    yield {"type": "error", "error": user_text}
                     # The model must be told WHY the tool failed, otherwise it reports 'no results'.
                     tool_results.append({
                         "tool_call_id": tool_call_id,
@@ -746,8 +803,8 @@ class Agent:
                         "content": json.dumps({
                             "status": "error",
                             "tool_name": tool_name,
-                            "error_kind": result.get("error_kind", "unknown"),
-                            "message": message,
+                            "error_kind": kind,
+                            "message": model_text,
                             "instruction": "Tell the user this action is temporarily unavailable. Do not say no products exist.",
                         }),
                     })

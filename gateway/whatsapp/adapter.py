@@ -479,6 +479,8 @@ class WhatsAppAdapter:
                 d = ev.get("directive", {})
                 comp = d.get("component", "")
                 props = d.get("props", {}) or {}
+                if comp == "SignInPrompt":
+                    sign_in_requested = True
                 if comp == "ProductGrid":
                     items = props.get("items") or props.get("products") or []
                     if isinstance(items, list) and items:
@@ -531,6 +533,11 @@ class WhatsAppAdapter:
                         seen_text.add(fallback)
                         text_parts.append(fallback)
             elif etype == "error":
+                # When a sign-in prompt fired this turn, the SignInPrompt renderer
+                # and the onboarding question already tell the user what to do —
+                # don't glue an error line onto that message.
+                if sign_in_requested:
+                    continue
                 msg = truncate_text(ev.get("error", "Something went wrong."))
                 if msg not in seen_text:
                     seen_text.add(msg)
