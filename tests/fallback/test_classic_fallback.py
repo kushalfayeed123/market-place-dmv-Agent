@@ -14,7 +14,7 @@ class TestClassicFallback:
         import os
         backend_main = os.path.join(os.path.dirname(__file__), "..", "..", "..", "backend", "app", "main.py")
         if os.path.exists(backend_main):
-            with open(backend_main, "r") as f:
+            with open(backend_main, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
             # Backend should not import from the agent layer
             assert "agent" not in content.lower() or "from agent" not in content
@@ -30,7 +30,7 @@ class TestClassicFallback:
                 module_path = os.path.join(backend_dir, module)
                 router_file = os.path.join(module_path, "router.py")
                 if os.path.exists(router_file):
-                    with open(router_file, "r") as f:
+                    with open(router_file, "r", encoding="utf-8", errors="replace") as f:
                         content = f.read()
                     # No agent imports in backend routers
                     assert "from agent" not in content

@@ -385,7 +385,11 @@ class WhatsAppAdapter:
                     token_info = await asyncio.wait_for(self._mint_session_token(wa_id), timeout=4.0)
                 except Exception:
                     token_info = None
-                if token_info:
+                # Validate the minted token before trusting it: a token the backend
+                # rejects would make _decide_intent treat the session as signed-in,
+                # so the sign-in gate would never fire and every authed tool would
+                # 401. Only store the token if /auth/me accepts it.
+                if token_info and await self._validate_token(token_info.get("access_token", "")):
                     session.user_token = token_info["access_token"]
                     session.user_id = token_info["user_id"]
                     session.role = token_info["role"]
@@ -637,6 +641,31 @@ class WhatsAppAdapter:
             "/internal/whatsapp/identity/lookup", {"wa_id": wa_id}
         )
 
+    async def _validate_token(self, access_token: str) -> bool:
+        """Return True if the backend accepts this token (GET /auth/me).
+
+        Mirrors resolve_identity() in gateway/main.py for the web path. Only
+        auth-kind failures invalidate the token; a transient backend error
+        keeps it so users are not locked out by a blip.
+        """
+        if not access_token:
+            return False
+        client = self._resolve_backend()
+        try:
+            if client is not None and hasattr(client, "call"):
+                await client.call("GET", "/auth/me", token=access_token)
+                return True
+        except Exception as exc:
+            kind = getattr(exc, "error_kind", "")
+            if kind in ("unauthenticated", "permission_denied"):
+                logger.info("dropping a rejected whatsapp session token")
+                return False
+            return True  # backend unreachable — don't lock the user out
+        # Fall back to the direct service-key path only for internal calls; for
+        # /auth/me a user token is required, so without a client we cannot
+        # validate and must not trust the token.
+        return False
+
     async def _mint_session_token(self, wa_id: str) -> dict | None:
         client = self._resolve_backend()
         if client is not None and hasattr(client, "call"):
@@ -818,11 +847,16 @@ class WhatsAppAdapter:
             )
             return
         tok = await self._mint_session_token(wa_id)
-        if tok:
+        if tok and await self._validate_token(tok.get("access_token", "")):
             session.user_token = tok["access_token"]
             session.user_id = tok["user_id"]
             session.role = tok["role"]
         else:
+            # Account was created/linked but the token is missing or rejected:
+            # stay anonymous so the sign-in gate can re-run cleanly instead of
+            # looping on "could not validate credentials".
+            session.user_token = None
+            session.role = None
             session.user_id = reg.get("user_id")
         resume = draft.get("resume_message")
         session.pending_confirmation = None

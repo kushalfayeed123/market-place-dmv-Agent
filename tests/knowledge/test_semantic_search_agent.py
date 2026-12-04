@@ -53,12 +53,13 @@ class FakeVectorStore:
 
 class FakeBackend:
     def __init__(self):
-        self.calls, self.last_pp = 0, {}
+        self.calls, self.last_pp, self.history = 0, {}, []
 
     async def call(self, method, path, *, token=None, params=None, path_params=None,
                    json_body=None, idempotency_key=None, correlation_id=None):
         self.calls += 1
         self.last_pp = path_params or {}
+        self.history.append((method, path, path_params or {}))
         if path_params and path_params.get("product_id") == "prod-50":
             return {"id": "prod-50", "title": "Red Leather Wallet", "merchant_id": "m-1",
                     "merchant_name": "Leather Co", "category_id": "cat-9", "category_name": "Accessories",
@@ -103,7 +104,12 @@ async def test_natural_language_query_runs_semantic_search_then_detail():
     assert "q" in parameters_for("search_products")["properties"]
     assert vs.queries and "red leather wallet" in vs.queries[0]
     assert backend.last_pp.get("product_id") == "prod-50"
-    assert backend.calls == 1
+    # semantic_search scans the live catalog and hydrates KB product docs
+    # (itself a detail call), so just assert the model's detail fetch happened
+    # and was the final backend call.
+    detail_calls = [c for c in backend.history if c[2].get("product_id") == "prod-50"]
+    assert len(detail_calls) >= 1
+    assert backend.history[-1][2].get("product_id") == "prod-50"
     assert model.calls == 3
     assert "tool" in [m.get("role") for m in model.received[1]]
 
@@ -112,7 +118,9 @@ async def test_natural_language_query_runs_semantic_search_then_detail():
     detail = next(d for d in directives if d["component"] == "ProductDetail")
     assert detail["props"]["name"] == "Red Leather Wallet"
     grid = next(d for d in directives if d["component"] == "ProductGrid")
-    assert grid["props"]["items"][0]["text"] == vs._items[0]["text"]
+    # KB product docs are hydrated into real product cards (name + price),
+    # so the grid item is the hydrated card, not the raw KB doc text.
+    assert grid["props"]["items"][0]["name"] == "Red Leather Wallet"
     blob = json.dumps(events).lower()
     assert "access_token" not in blob and "user_token" not in blob
 

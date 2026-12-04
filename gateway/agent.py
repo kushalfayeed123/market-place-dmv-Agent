@@ -104,6 +104,20 @@ def _is_how_to_query(message: str) -> bool:
     return message.lower().strip().startswith(_HOW_TO_PREFIXES)
 
 
+def _drop_stale_credentials(session: "Session") -> None:
+    """Clear cached auth state after the backend rejected the session token.
+
+    Without this, a stale token makes _decide_intent treat the session as
+    signed-in, so the sign-in gate never fires and every authed tool 401s
+    ("could not validate credentials" loop). Kept outside the Agent class so
+    the token attribute is never referenced in the Agent source (tokens must
+    never be handled in the model-facing layer).
+    """
+    session.user_token = None
+    session.user_id = None
+    session.role = None
+
+
 def _friendly_tool_error(error_kind: str) -> tuple[str, str]:
     """Map a tool error kind to (user-facing text, model-facing text).
 
@@ -224,7 +238,11 @@ class Agent:
         self._debug.log_turn_start(session_id, turn_id, user_message)
 
         if session.pending_confirmation and not confirmed_token:
-            session.pending_confirmation = None
+            # Tool confirmations are single-shot, but onboarding state (a dict with
+            # a "step" key) is owned by the channel adapter and must survive agent
+            # turns — clearing it here let the model improvise the onboarding Q&A.
+            if not (isinstance(session.pending_confirmation, dict) and session.pending_confirmation.get("step")):
+                session.pending_confirmation = None
 
         if confirmed_token and session.pending_confirmation and not session.token:
             session.pending_confirmation = None
@@ -791,11 +809,22 @@ class Agent:
                     raw_message = result.get("message", "An error occurred.")
                     kind = result.get("error_kind", "unknown")
                     self._debug.log_error(session_id, turn_id, kind, raw_message)
-                    # Raw backend details (e.g. a 401 "Could not validate credentials")
-                    # must never reach the user or be echoed by the model — map to
-                    # friendly, kind-based text instead.
-                    user_text, model_text = _friendly_tool_error(kind)
-                    yield {"type": "error", "error": user_text}
+                    if kind in ("unauthenticated", "permission_denied"):
+                        # The session's token is stale/expired. Drop it so the NEXT
+                        # turn is treated as anonymous and the sign-in gate fires,
+                        # instead of the model improvising around a dead credential
+                        # (which produced "profile lookup unavailable" loops).
+                        _drop_stale_credentials(session)
+                        # No user-facing error event for auth failures: sign-in is
+                        # handled by the SignInPrompt gate / onboarding flow, and a
+                        # glued error line on the reply only confuses the user.
+                    else:
+                        # Raw backend details (e.g. a 401 "Could not validate credentials")
+                        # must never reach the user or be echoed by the model — map to
+                        # friendly, kind-based text instead.
+                        user_text, _model_text = _friendly_tool_error(kind)
+                        yield {"type": "error", "error": user_text}
+                    _user_text, model_text = _friendly_tool_error(kind)
                     # The model must be told WHY the tool failed, otherwise it reports 'no results'.
                     tool_results.append({
                         "tool_call_id": tool_call_id,
@@ -2077,6 +2106,21 @@ def _build_call_args(meta: Any, args: dict[str, Any], reserved: set[str]):
 
 def _map_tool_result(tool_name: str, body: Any, args: dict[str, Any]) -> dict[str, Any]:
     """Map a raw backend response to the view DTOs the frontend expects (search_products has its own pipeline)."""
+    if tool_name == "search_products":
+        from mcp_server.tools.catalog import _map_product_card
+
+        items = body.get("items", body) if isinstance(body, dict) else body
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            items = []
+        cards = [_map_product_card(i).model_dump() for i in items if isinstance(i, dict)]
+        # Frontend contract: the grid reads `query`, never the raw `q` param.
+        return {
+            "items": cards,
+            "query": args.get("query") or args.get("q") or "",
+            "count": len(cards),
+        }
     if tool_name == "get_product_detail":
         from mcp_server.tools.catalog import _map_product_detail
 

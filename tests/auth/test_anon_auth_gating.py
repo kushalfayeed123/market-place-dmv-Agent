@@ -381,17 +381,39 @@ class TestRoleAllowlistEnforcement:
         assert all("Could not validate credentials" not in e for e in errors)
 
     @pytest.mark.asyncio
-    async def test_unauthenticated_error_never_leaks_raw_backend_detail(self):
-        """A 401 from the backend must surface as a friendly sign-in nudge, never as
-        the raw FastAPI detail string."""
+    async def test_unauthenticated_error_drops_stale_token_silently(self):
+        """A 401 means the session token is stale: it must be dropped (so the
+        sign-in gate fires next turn) and NO error event may leak raw backend
+        detail to the user — sign-in is handled by the SignInPrompt gate."""
         model = ToolCallingModel("get_user_profile")
         agent = _make_tool_agent(model, UnauthorizedBackend())
         session = Session(session_id="expired-token", role="buyer", user_token="Bearer expired")
         events = [ev async for ev in agent.run_turn(session, "show my profile")]
         errs = [e["error"] for e in events if e.get("type") == "error"]
-        assert errs, "expected an error event for the 401"
         assert all("Could not validate credentials" not in e for e in errs)
-        assert any("sign in" in e.lower() for e in errs)
+        # Stale credentials cleared -> next turn is anonymous -> gate fires
+        assert session.user_token is None
+        assert session.role is None
+        assert session.user_id is None
+        intent, _ = await agent._decide_intent("buy this phone", session)
+        assert intent == "action"
+
+    @pytest.mark.asyncio
+    async def test_non_auth_error_still_yields_friendly_event_and_keeps_token(self):
+        """Non-auth tool errors keep the friendly error event and do NOT clear
+        the session token."""
+        class FlakyBackend:
+            async def call(self, method, path, **kwargs):
+                raise ToolError("database is on fire", error_kind="backend_error", status_code=500)
+
+        model = ToolCallingModel("get_user_profile")
+        agent = _make_tool_agent(model, FlakyBackend())
+        session = Session(session_id="flaky", role="buyer", user_token="Bearer ok")
+        events = [ev async for ev in agent.run_turn(session, "show my profile")]
+        errs = [e["error"] for e in events if e.get("type") == "error"]
+        assert errs, "expected a friendly error event for non-auth failures"
+        assert all("database is on fire" not in e for e in errs)
+        assert session.user_token == "Bearer ok"
 
     def test_friendly_tool_error_mapping(self):
         user_text, model_text = _friendly_tool_error("unauthenticated")

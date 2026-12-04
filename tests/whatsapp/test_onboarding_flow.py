@@ -100,6 +100,118 @@ async def test_onboarding_advances_and_agent_not_called(monkeypatch):
     assert sess2.pending_confirmation is None
 
 
+class RejectingAuthBackend(FakeBackend):
+    """Backend whose session-token is minted but then REJECTED by /auth/me
+    (simulates an expired/invalid token) — the adapter must not store it."""
+
+    async def call(self, method, path, **kwargs):
+        if path == "/auth/me":
+            from mcp_server.backend_client import ToolError
+
+            raise ToolError("Could not validate credentials", error_kind="unauthenticated", status_code=401)
+        return await super().call(method, path, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_onboarding_drops_token_rejected_by_auth_me():
+    """If the freshly minted session token fails /auth/me, the session must stay
+    anonymous (no stale token) so the sign-in gate can fire cleanly later."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = RejectingAuthBackend(lookup_found=False)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000044444"
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.create_session()
+    sess.session_id = sid
+    await adapter._start_onboarding(sess, wa, port, adapter.config)
+    await sessions.save_session(sess)
+
+    await post(app, "rt1", wa, "buyer")
+    await post(app, "rt2", wa, "Ada Lovelace")
+    await post(app, "rt3", wa, "ada@example.com")
+    port.sent.clear()
+    await post(app, "rt4", wa, "yes")
+
+    sess2 = await sessions.get_session(sid)
+    assert sess2.user_token is None, "a token rejected by /auth/me must not be stored"
+    assert sess2.role is None
+    assert sess2.user_id == "u-new"  # account was still created
+    assert sess2.pending_confirmation is None
+
+
+class CountingAgent:
+    """Wraps a real Agent and counts run_turn invocations."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls = 0
+
+    async def run_turn(self, session, user_message, confirmed_token=None):
+        self.calls += 1
+        async for ev in self.inner.run_turn(session, user_message, confirmed_token=confirmed_token):
+            yield ev
+
+
+@pytest.mark.asyncio
+async def test_link_account_phrase_enters_deterministic_onboarding():
+    """Regression test for the reported bug: 'Link my account' on WhatsApp must
+    fire the sign-in gate (even if the LLM classifier says 'info') and then be
+    owned by the deterministic state machine — no model-improvised Q&A, no
+    glued 'sign in' error text, no location questions mid-onboarding."""
+    from tests.auth.test_anon_auth_gating import _make_agent
+
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    inner, _b = _make_agent("info")  # model misclassifies; keyword gate must win
+    agent = CountingAgent(inner)
+    backend = FakeBackend(lookup_found=False)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000033333"
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+
+    # 1. "Link my account" -> gate fires, SignInPrompt -> adapter starts onboarding
+    await post(app, "sg1", wa, "Link my account")
+    assert agent.calls == 1
+    bodies = [m.body for m in port.sent]
+    assert any("buyer or a merchant" in b for b in bodies), bodies
+    assert all("Could not validate credentials" not in b for b in bodies), bodies
+    assert all("location" not in b.lower() for b in bodies), bodies
+
+    # 2-5. Replies are consumed by the state machine; the agent is NOT called again
+    port.sent.clear()
+    await post(app, "sg2", wa, "merchant")
+    assert agent.calls == 1, "onboarding reply must not reach the agent"
+    assert any("name" in m.body.lower() for m in port.sent), [m.body for m in port.sent]
+
+    port.sent.clear()
+    await post(app, "sg3", wa, "Segun Ajanaku")
+    assert agent.calls == 1
+    assert any("email" in m.body.lower() for m in port.sent), [m.body for m in port.sent]
+
+    port.sent.clear()
+    await post(app, "sg4", wa, "segun@example.com")
+    assert agent.calls == 1
+    assert any("confirm" in m.body.lower() for m in port.sent), [m.body for m in port.sent]
+
+    port.sent.clear()
+    await post(app, "sg5", wa, "yes")
+    # _finish_onboarding replays the resume message through the agent once
+    assert agent.calls == 2, "resume replay after account creation is expected"
+    assert any("account is ready" in m.body.lower() for m in port.sent), [m.body for m in port.sent]
+
+    sess = await sessions.get_session(sid)
+    assert sess is not None and sess.user_token == "tok-123"
+    assert sess.pending_confirmation is None
+
+
 @pytest.mark.asyncio
 async def test_onboarding_invalid_email_reasks():
     redis_client = fakeredis.FakeRedis(decode_responses=True)
