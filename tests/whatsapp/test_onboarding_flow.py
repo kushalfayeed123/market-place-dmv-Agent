@@ -234,3 +234,86 @@ async def test_onboarding_invalid_email_reasks():
     assert any("email" in m.body.lower() and "right" in m.body.lower() for m in port.sent)
     sess2 = await sessions.get_session(sid)
     assert sess2.pending_confirmation["step"] == "ask_email"  # stayed on ask_email
+
+
+# ── OTP → link flow (email already belongs to a web account) ──────────────
+
+@pytest.mark.asyncio
+async def test_existing_email_triggers_otp_then_link():
+    """When register 409s (email exists), the adapter must switch to the
+    verify_email step, send an OTP, verify the code, link the wa_id, mint a
+    token, and clear onboarding state."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=False, register_conflict=True, otp_code="654321")
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000099999"
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.create_session()
+    sess.session_id = sid
+    # Drive the state machine to ask_email with a name already collected.
+    sess.pending_confirmation = {
+        "step": "ask_email", "wa_id": wa, "role": "buyer", "name": "Existing User",
+        "resume_message": "Link my account",
+    }
+    await sessions.save_session(sess)
+
+    # 1. Provide the existing email -> register 409 -> OTP sent, step=verify_email
+    port.sent.clear()
+    await post(app, "otp1", wa, "existing@example.com")
+    sess2 = await sessions.get_session(sid)
+    assert sess2.pending_confirmation["step"] == "verify_email", sess2.pending_confirmation
+    assert backend.otp_sent_for == (wa, "existing@example.com")
+    assert any("verification code" in m.body.lower() or "6-digit" in m.body.lower() for m in port.sent), \
+        [m.body for m in port.sent]
+    assert agent.calls == 0
+
+    # 2. Wrong code -> stays on verify_email, not linked
+    port.sent.clear()
+    await post(app, "otp2", wa, "000000")
+    sess3 = await sessions.get_session(sid)
+    assert sess3.pending_confirmation["step"] == "verify_email"
+    assert backend.linked is False
+    assert any("didn't match" in m.body.lower() for m in port.sent)
+
+    # 3. Correct code -> linked, token minted, state cleared, resume replayed
+    port.sent.clear()
+    await post(app, "otp3", wa, "654321")
+    assert backend.linked is True
+    sess4 = await sessions.get_session(sid)
+    assert sess4.pending_confirmation is None
+    assert sess4.user_token == "tok-123"
+    assert any("linked" in m.body.lower() or "ready" in m.body.lower() for m in port.sent), \
+        [m.body for m in port.sent]
+    # Resume message was replayed through the agent (agent.calls == 1)
+    assert agent.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_otp_flow_cancel_escapes_onboarding():
+    """Typing 'cancel' during verify_email must clear the state and let the
+    agent take over on the next message."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=False, register_conflict=True)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000088888"
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.create_session()
+    sess.session_id = sid
+    sess.pending_confirmation = {"step": "verify_email", "wa_id": wa, "email": "x@example.com"}
+    await sessions.save_session(sess)
+
+    port.sent.clear()
+    await post(app, "otp-cancel", wa, "cancel")
+    sess2 = await sessions.get_session(sid)
+    assert sess2.pending_confirmation is None
+    assert any("cancel" in m.body.lower() for m in port.sent)

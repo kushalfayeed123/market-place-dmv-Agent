@@ -9,6 +9,8 @@ import hashlib
 import hmac
 import logging
 import os
+import re
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -16,6 +18,8 @@ from starlette.responses import PlainTextResponse, Response
 
 from .meta import MetaWhatsAppClient
 from .port import (
+    MAX_TEXT_LENGTH,
+    INTERACTIVE_BODY_LIMIT,
     SentMessage,
     WhatsAppPort,
     truncate_text,
@@ -24,9 +28,76 @@ from .renderer import WhatsAppRenderer
 
 logger = logging.getLogger("gateway.whatsapp.adapter")
 
+# How long an onboarding state may stay pending before it auto-expires.15 minutes
+# matches the backend session-token TTL and prevents users from being trapped
+# indefinitely if they abandon mid-flow.
+ONBOARDING_TIMEOUT_SECONDS = 15 * 60
+
+# Fields a user may change during onboarding via "change <field> <value>".
+# Anything else (step, resume_message, role via change, wa_id, ...) is rejected
+# so the state machine cannot be short-circuited.
+ONBOARDING_EDITABLE_FIELDS = {"name", "email", "role"}
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+_MD_BOLD = re.compile(r"\*\*([^*]+)\*\*")
+_MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_MD_STRIKETHROUGH = re.compile(r"~~([^~]+)~~")
+_MD_HEADER = re.compile(r"^#{1,6}\s+", re.MULTILINE)
+_MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_MD_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$", re.MULTILINE)
+_MD_TABLE_SEP = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$", re.MULTILINE)
+
+
+def markdown_to_whatsapp(text: str) -> str:
+    """Convert common markdown to WhatsApp's mini-markup.
+
+    WhatsApp supports *bold*, _italic_, ~strikethrough~ and ```monospace```.
+    Headers, tables and inline links are flattened to plain text because
+    WhatsApp renders them raw or not at all.
+    """
+    if not text:
+        return text
+    text = _MD_LINK.sub(lambda m: f"{m.group(1)} ({m.group(2)})", text)
+    text = _MD_BOLD.sub(r"*\1*", text)
+    text = _MD_ITALIC.sub(r"_\1_", text)
+    text = _MD_STRIKETHROUGH.sub(r"~\1~", text)
+    text = _MD_HEADER.sub("", text)
+    # Drop table separator rows entirely, then strip leading/trailing pipes
+    # from remaining table rows and join cells with " | ".
+    text = _MD_TABLE_SEP.sub("", text)
+    text = _MD_TABLE_ROW.sub(lambda m: m.group(0).strip().strip("|").replace("|", " | "), text)
+    return text
+
+
+def split_long_text(body: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
+    """Split a long body into multiple messages on paragraph boundaries so we
+    never cut mid-sentence. Falls back to hard truncation only when a single
+    paragraph exceeds the limit."""
+    if len(body) <= limit:
+        return [body]
+    paragraphs = body.split("\n\n")
+    chunks: list[str] = []
+    current = ""
+    for para in paragraphs:
+        candidate = f"{current}\n\n{para}" if current else para
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        if len(para) > limit:
+            for i in range(0, len(para), limit):
+                chunks.append(truncate_text(para[i:i + limit], limit))
+        else:
+            current = para
+    if current:
+        chunks.append(current)
+    return chunks or [truncate_text(body, limit)]
 
 
 def _wa_id_hash(wa_id: str) -> str:
@@ -63,9 +134,17 @@ def _extract_user_message(msg: dict[str, Any]) -> str:
         interactive = msg.get("interactive", {}) or {}
         itype = interactive.get("type", "")
         if itype == "button_reply":
-            return (interactive.get("button_reply", {}).get("title", "") or "").strip()
+            br = interactive.get("button_reply", {}) or {}
+            title = (br.get("title", "") or "").strip()
+            rid = (br.get("id", "") or "").strip()
+            # Pass the ID so the agent can resolve what was actually tapped
+            # instead of guessing from a truncated title.
+            return f"{title} [id:{rid}]" if rid and title else (title or rid)
         if itype == "list_reply":
-            return (interactive.get("list_reply", {}).get("title", "") or "").strip()
+            lr = interactive.get("list_reply", {}) or {}
+            title = (lr.get("title", "") or "").strip()
+            rid = (lr.get("id", "") or "").strip()
+            return f"{title} [id:{rid}]" if rid and title else (title or rid)
         return ""
     if mtype == "location":
         loc = msg.get("location", {}) or {}
@@ -195,6 +274,7 @@ class WhatsAppAdapter:
         agent: Any,
         port: WhatsAppPort,
         backend_client: Any,
+        gate: Any = None,
     ) -> None:
         self.config = config
         self.redis = redis_client
@@ -202,10 +282,14 @@ class WhatsAppAdapter:
         self.agent = agent
         self.port = port
         self.backend_client = backend_client
+        # Confirmation gate for mutating_financial tools (optional; when None
+        # the 6b confirmation path degrades gracefully instead of crashing).
+        self.gate = gate
         # Optional lazy factories (set by the gateway lifespan) so agent /
         # backend_client resolve to the live singletons after startup.
         self._agent_factory = None
         self._backend_factory = None
+        self._gate_factory = None
         # Set by the thin route handlers so handle_*_raw can reach the request.
         self._last_request: Any = None
 
@@ -222,6 +306,13 @@ class WhatsAppAdapter:
         if self._backend_factory is not None:
             self.backend_client = self._backend_factory()
         return self.backend_client
+
+    def _resolve_gate(self) -> Any:
+        if self.gate is not None:
+            return self.gate
+        if self._gate_factory is not None:
+            self.gate = self._gate_factory()
+        return self.gate
 
     # ------------------------------------------------------------------
     # GET /webhooks/whatsapp  â€” handshake
@@ -275,8 +366,8 @@ class WhatsAppAdapter:
         if not self._verify_signature(raw_body, signature_header):
             raise HTTPException(status_code=401, detail="Invalid webhook signature")
 
-        # â”€â”€ 2. Dedupe â”€â”€
-        # The payload structure: entry[0].changes[0].value.messages[0]
+        # â”€â”€ 2. Collect all messages from the payload â”€â”€
+        # Meta can batch multiple messages in one webhook; process each.
         entry = payload.get("entry", [])
         if not entry:
             return Response(status_code=200)
@@ -288,58 +379,56 @@ class WhatsAppAdapter:
         if not messages:
             return Response(status_code=200)
 
-        msg = messages[0]
-        msg_id = msg.get("id")
-        msg.get("type")
-        wa_id = _normalize_wa_id(msg.get("from"))
-        msg.get("timestamp")
-
-        if not msg_id or not wa_id:
-            return Response(status_code=200)
-
-        dedupe = await self.redis.set(_dedupe_key(msg_id), "1", nx=True, ex=86400)
-        if not dedupe:
-            # Replay â€” ack 200 and stop.
-            return Response(status_code=200)
-
-        # â”€â”€ 3. Perâ€‘user lock â”€â”€
-        # Simple SET NX token lock (works on real Redis and fakeredis alike;
-        # single gateway process, so no Lua needed).
         import uuid as _uuid
 
-        lock_key = _lock_key(wa_id)
-        lock_token = _uuid.uuid4().hex
-        acquired = await self.redis.set(lock_key, lock_token, nx=True, ex=60)
-        if not acquired:
-            return Response(status_code=200)
+        for msg in messages:
+            msg_id = msg.get("id")
+            wa_id = _normalize_wa_id(msg.get("from"))
+            if not msg_id or not wa_id:
+                continue
 
-        try:
-            # Wrap the entire processing in a broad exception guard: a webhook
-            # must ALWAYS return 200 to Meta (it retries non-200s), so any
-            # unexpected error is logged and swallowed with a calm reply.
+            # â”€â”€ 3. Per-user lock FIRST â”€â”€
+            # Acquire the lock before dedupe so a message is never permanently
+            # lost when the lock is held by another request.
+            lock_key = _lock_key(wa_id)
+            lock_token = _uuid.uuid4().hex
+            acquired = await self.redis.set(lock_key, lock_token, nx=True, ex=60)
+            if not acquired:
+                # Another request is processing for this wa_id; ack 200.
+                continue
+
             try:
-                return await self._process_message(
-                    msg, msg_id, wa_id, lock_key, lock_token
-                )
-            except Exception:
-                logger.exception(
-                    "WhatsApp webhook processing failed for wa_id hash=%s",
-                    _wa_id_hash(wa_id)[:12],
-                )
-                await _safe_send_text(
-                    self.port,
-                    wa_id,
-                    "Something went wrong on my end — please try again in a moment.",
-                )
-                return Response(status_code=200)
-        finally:
-            # Release the lock only if we still hold it.
-            try:
-                held = await self.redis.get(lock_key)
-                if held == lock_token:
-                    await self.redis.delete(lock_key)
-            except Exception:
-                pass
+                # â”€â”€ 4. Dedupe (only after lock acquired) â”€â”€
+                dedupe = await self.redis.set(_dedupe_key(msg_id), "1", nx=True, ex=86400)
+                if not dedupe:
+                    # Already handled this message id; skip.
+                    continue
+
+                try:
+                    return await self._process_message(
+                        msg, msg_id, wa_id, lock_key, lock_token
+                    )
+                except Exception:
+                    logger.exception(
+                        "WhatsApp webhook processing failed for wa_id hash=%s",
+                        _wa_id_hash(wa_id)[:12],
+                    )
+                    await _safe_send_text(
+                        self.port,
+                        wa_id,
+                        "Something went wrong on my end — please try again in a moment.",
+                    )
+                    return Response(status_code=200)
+            finally:
+                # Release the lock only if we still hold it.
+                try:
+                    held = await self.redis.get(lock_key)
+                    if isinstance(held, bytes):
+                        held = held.decode()
+                    if held == lock_token:
+                        await self.redis.delete(lock_key)
+                except Exception:
+                    pass
 
         return Response(status_code=200)
 
@@ -368,6 +457,23 @@ class WhatsAppAdapter:
         # when they try to place an order.
         user_message = _extract_user_message(msg)
         identity = None
+        # If we already have a token, check it is still valid (handles expiry:
+        # the backend issues ~15 min tokens; once expired /auth/me 401s and we
+        # silently re-mint before considering onboarding).
+        if session.user_token and not self.config.get("whatsapp_echo_mode"):
+            if not await self._validate_token(session.user_token):
+                # Stale/expired token: clear and try to re-mint silently.
+                session.user_token = None
+                session.user_id = None
+                session.role = None
+                try:
+                    token_info = await asyncio.wait_for(self._mint_session_token(wa_id), timeout=4.0)
+                except Exception:
+                    token_info = None
+                if token_info and await self._validate_token(token_info.get("access_token", "")):
+                    session.user_token = token_info["access_token"]
+                    session.user_id = token_info["user_id"]
+                    session.role = token_info["role"]
         if not session.user_token and not self.config.get("whatsapp_echo_mode"):
             try:
                 # Bound the lookup so a slow backend never blocks the turn.
@@ -432,12 +538,16 @@ class WhatsAppAdapter:
             if low in ("yes", "confirm", "proceed", "checkout", "sure", "ok"):
                 token = f"confirm-{session.turn_counter}-{wa_id}"
                 tool_name = pending.get("tool_name", "initiate_checkout")
-                try:
-                    await self.gate.store_token(
-                        session.session_id, session.turn_counter, tool_name, token
-                    )
-                except Exception as exc:
-                    logger.warning("store confirmed_token failed: %r", exc)
+                gate = self._resolve_gate()
+                if gate is not None:
+                    try:
+                        await gate.store_token(
+                            session.session_id, session.turn_counter, tool_name, token
+                        )
+                    except Exception as exc:
+                        logger.warning("store confirmed_token failed: %r", exc)
+                else:
+                    logger.debug("No gate configured; skipping store_token")
                 confirmed_token = token
 
         # 6. Agent turn
@@ -506,13 +616,12 @@ class WhatsAppAdapter:
             etype = ev.get("type")
             if etype == "text":
                 content = (ev.get("content", "") or "").strip()
-                # Skip empty, exact duplicates within this turn, and any
-                # miss-claim text when a sibling directive had real hits.
-                if not content or content in seen_text:
+                # Skip empty; keep miss-text suppression but do NOT dedupe
+                # streamed fragments — they should combine into one message.
+                if not content:
                     continue
                 if _is_miss(content) and hit_tools:
                     continue
-                seen_text.add(content)
                 text_parts.append(content)
             elif etype == "ui_directive":
                 directive = ev.get("directive", {})
@@ -526,15 +635,11 @@ class WhatsAppAdapter:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "WhatsApp renderer failed for component %s: %r",
-                        comp,
-                        exc,
+                        "WhatsApp renderer failed for component %s: %r", comp, exc,
                     )
-                    # Fall back: render the directive props as plain text so
-                    # the user still sees the data (e.g. external store links).
+                    # Fall back: render props as plain text so the user still sees data.
                     fallback = _directive_to_text(comp, props)
-                    if fallback and fallback not in seen_text:
-                        seen_text.add(fallback)
+                    if fallback:
                         text_parts.append(fallback)
             elif etype == "error":
                 # When a sign-in prompt fired this turn, the SignInPrompt renderer
@@ -542,26 +647,18 @@ class WhatsAppAdapter:
                 # don't glue an error line onto that message.
                 if sign_in_requested:
                     continue
-                msg = truncate_text(ev.get("error", "Something went wrong."))
-                if msg not in seen_text:
-                    seen_text.add(msg)
-                    text_parts.append(msg)
+                text_parts.append(truncate_text(ev.get("error", "Something went wrong.")))
 
-        # Send the coalesced text as a single WhatsApp message.
+        # Send the coalesced text as WhatsApp message(s). Convert markdown and
+        # split on paragraph boundaries so we never cut mid-sentence. Text is
+        # sent before directives so the intro arrives first.
         if text_parts:
-            combined = " ".join(text_parts)
-            # Final guard: don't send a message that is identical to the last
-            # one we sent in this session (prevents repeated replies).
-            last_sent = getattr(session, "_last_sent_text", None)
-            if combined != last_sent:
-                session._last_sent_text = combined
-                await _safe_send_text(self.port, wa_id, truncate_text(combined))
-            else:
-                # Same as last time — send a short natural follow-up instead.
-                await _safe_send_text(
-                    self.port, wa_id,
-                    "Is there anything else I can help you with?",
-                )
+            combined = markdown_to_whatsapp(" ".join(text_parts))
+            chunks = split_long_text(combined, MAX_TEXT_LENGTH)
+            for chunk in chunks:
+                final = chunk.strip()
+                if final:
+                    await _safe_send_text(self.port, wa_id, final)
 
         if sign_in_requested and not (session.pending_confirmation or {}).get("step"):
             # Unauthenticated user tried an action (e.g. checkout): start the
@@ -577,6 +674,7 @@ class WhatsAppAdapter:
             session.pending_confirmation = {
                 "step": "ask_role",
                 "wa_id": wa_id,
+                "started_at": time.time(),
                 "resume_message": resume or "Please continue my checkout.",
             }
             await _safe_send_text(self.port, wa_id, self._ask_question("ask_role", wa_id))
@@ -589,37 +687,57 @@ class WhatsAppAdapter:
     # ------------------------------------------------------------------
 
     async def _backend_internal(self, path: str, payload: dict) -> dict | None:
-        """Call a backend /internal/* endpoint.
+        """Call a backend /internal/* endpoint. Returns the JSON body on 200,
+        None otherwise."""
+        data, _status = await self._backend_internal_status(path, payload)
+        return data
+
+    async def _backend_internal_status(self, path: str, payload: dict) -> tuple[dict | None, int]:
+        """Call a backend /internal/* endpoint and return (body, status_code).
 
         Uses the injected ``backend_client`` when it supports service-key
         internal calls (production: BackendClient with X-Service-Key header);
         otherwise falls back to a direct httpx POST with the service key.
         """
-        # Preferred: route through the shared BackendClient so correlation,
-        # timeouts and retries are uniform. BackendClient.call supports an
-        # extra_headers passthrough via `headers` kwarg on newer versions;
-        # to stay compatible we do a direct call with the service key.
         import httpx
+
+        # Preferred: route through the shared BackendClient so correlation,
+        # timeouts and retries are uniform.
+        client = self._resolve_backend()
+        if client is not None and hasattr(client, "call"):
+            try:
+                data = await client.call(
+                    "POST",
+                    path,
+                    json_body=payload,
+                    headers={"X-Service-Key": self.config.get("internal_service_key", "")},
+                )
+                return data, 200
+            except Exception as exc:
+                status = getattr(exc, "status_code", 0) or 0
+                logger.warning("internal call %s via client failed: %r", path, exc)
+                if status:
+                    return None, status
 
         base = self.config.get("backend_api_url", "http://localhost:8000")
         prefix = self.config.get("backend_api_prefix", "/api/v1")
         key = self.config.get("internal_service_key", "")
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.post(
+            async with httpx.AsyncClient(timeout=10) as http:
+                resp = await http.post(
                     f"{base}{prefix}{path}",
                     json=payload,
                     headers={"X-Service-Key": key},
                 )
                 if resp.status_code == 200:
-                    return resp.json()
+                    return resp.json(), 200
                 logger.warning(
                     "internal call %s -> %s %s", path, resp.status_code, resp.text[:120]
                 )
-                return None
+                return None, resp.status_code
         except Exception as exc:
             logger.warning("internal call %s failed: %r", path, exc)
-            return None
+            return None, 0
 
     async def _lookup_identity(self, wa_id: str) -> dict | None:
         """Resolve wa_id -> user. Uses the backend internal lookup endpoint;
@@ -646,25 +764,31 @@ class WhatsAppAdapter:
 
         Mirrors resolve_identity() in gateway/main.py for the web path. Only
         auth-kind failures invalidate the token; a transient backend error
-        keeps it so users are not locked out by a blip.
+        keeps it so users are not locked out by a blip. Any other exception
+        (including TypeError from a misconfigured client) must NOT be treated
+        as "valid" — fail closed.
         """
         if not access_token:
             return False
         client = self._resolve_backend()
+        if client is None or not hasattr(client, "call"):
+            # Without a client we cannot validate — do not trust the token.
+            return False
         try:
-            if client is not None and hasattr(client, "call"):
-                await client.call("GET", "/auth/me", token=access_token)
-                return True
+            await client.call("GET", "/auth/me", token=access_token)
+            return True
         except Exception as exc:
             kind = getattr(exc, "error_kind", "")
             if kind in ("unauthenticated", "permission_denied"):
                 logger.info("dropping a rejected whatsapp session token")
                 return False
-            return True  # backend unreachable — don't lock the user out
-        # Fall back to the direct service-key path only for internal calls; for
-        # /auth/me a user token is required, so without a client we cannot
-        # validate and must not trust the token.
-        return False
+            # Only treat known transient errors as "keep the token".
+            status = getattr(exc, "status_code", None)
+            if status in (502, 503, 504):
+                return True  # backend unreachable — don't lock the user out
+            # Any other error (TypeError, network failure, etc.) — fail closed.
+            logger.warning("token validation error (failing closed): %r", exc)
+            return False
 
     async def _mint_session_token(self, wa_id: str) -> dict | None:
         client = self._resolve_backend()
@@ -688,24 +812,48 @@ class WhatsAppAdapter:
     # Onboarding state machine (M2)
     # ------------------------------------------------------------------
 
-    def _ask_question(self, step: str, wa_id: str) -> str:
-        """Return the question text for each onboarding step. Deterministic â€”
-        never free-form model output."""
+    def _ask_question(self, step: str, wa_id: str, state: dict | None = None) -> str:
+        """Return the question text for each onboarding step. Deterministic —
+        never free-form model output. The confirm step is formatted from the
+        actual state so role/name/email render instead of showing literals."""
+        state = state or {}
+        if step == "confirm":
+            return (
+                "Please confirm your details:\n"
+                f"- Role: {state.get('role', 'buyer')}\n"
+                f"- Name: {state.get('name', '')}\n"
+                f"- Email: {state.get('email', '')}\n"
+                "Reply 'yes' to create your account, 'no' to go back, or "
+                "'change <field> <value>'."
+            )
         questions = {
             "ask_role": "Welcome! Are you a buyer or a merchant? (Please reply 'buyer' or 'merchant')",
             "ask_name": "Great! What is your name? (You can also say 'use my WhatsApp name')",
             "ask_email": "Thanks! What email address should we use for your account?",
             "verify_email": "We sent a verification code to your email. Please reply with the code.",
-            "confirm": "Please confirm your details:\n- Role: {role}\n- Name: {name}\n- Email: {email}\nReply 'yes' to create your account, 'no' to go back, or 'change <field> <value>'.",
             "create": "Creating your account...",
         }
         return questions.get(step, "Let's get started. Are you a buyer or a merchant?")
+
+    def _onboarding_expired(self, state: dict) -> bool:
+        """True when the onboarding state has been pending longer than the timeout."""
+        started = state.get("started_at")
+        if not started:
+            return False
+        try:
+            return (time.time() - float(started)) > ONBOARDING_TIMEOUT_SECONDS
+        except (TypeError, ValueError):
+            return False
 
     async def _start_onboarding(
         self, session, wa_id: str, port: WhatsAppPort, config: dict
     ) -> Response:
         """Entry point: begin onboarding for an unknown wa_id."""
-        session.pending_confirmation = {"step": "ask_role", "wa_id": wa_id}
+        session.pending_confirmation = {
+            "step": "ask_role",
+            "wa_id": wa_id,
+            "started_at": time.time(),
+        }
         await _safe_send_text(port, wa_id, self._ask_question("ask_role", wa_id))
         return Response(status_code=200)
 
@@ -722,9 +870,25 @@ class WhatsAppAdapter:
         text = (user_message or "").strip()
         low = text.lower()
 
-        # Global commands
+        # Expire stale onboarding state so users are never trapped indefinitely.
+        if self._onboarding_expired(state):
+            session.pending_confirmation = None
+            return False  # fall through to the agent
+
+        # Global commands: cancel / menu / restart all escape or reset onboarding.
+        if low in ("cancel", "menu", "stop", "exit", "quit"):
+            session.pending_confirmation = None
+            await _safe_send_text(
+                self.port, wa_id,
+                "Okay, I've cancelled the sign-up. Just send me a message whenever you're ready.",
+            )
+            return True
         if low in ("start over", "restart"):
-            session.pending_confirmation = {"step": "ask_role", "wa_id": wa_id}
+            session.pending_confirmation = {
+                "step": "ask_role",
+                "wa_id": wa_id,
+                "started_at": time.time(),
+            }
             await _safe_send_text(self.port, wa_id, self._ask_question("ask_role", wa_id))
             return True
         if low == "skip" and step in ("ask_name",):
@@ -735,11 +899,27 @@ class WhatsAppAdapter:
         if low.startswith("change "):
             parts = text.split(" ", 2)
             if len(parts) == 3:
-                state[parts[1]] = parts[2]
+                field, value = parts[1].lower(), parts[2].strip()
+                if field not in ONBOARDING_EDITABLE_FIELDS:
+                    await _safe_send_text(
+                        self.port, wa_id,
+                        f"You can only change: {', '.join(sorted(ONBOARDING_EDITABLE_FIELDS))}.",
+                    )
+                    return True
+                # Normalise the role value so 'change role merchant' maps correctly.
+                if field == "role":
+                    if value.lower() in ("merchant", "sell", "seller"):
+                        value = "merchant_owner"
+                    elif value.lower() in ("buyer", "buy"):
+                        value = "buyer"
+                    else:
+                        await _safe_send_text(self.port, wa_id, "Role must be 'buyer' or 'merchant'.")
+                        return True
+                state[field] = value
                 session.pending_confirmation = state
                 await _safe_send_text(
                     self.port, wa_id,
-                    f"Got it — {parts[1]} = {parts[2]}. {self._ask_question(step, wa_id)}",
+                    f"Got it — {field} = {value}. {self._ask_question(step, wa_id, state)}",
                 )
             else:
                 await _safe_send_text(self.port, wa_id, "Please say 'change <field> <value>'.")
@@ -764,7 +944,13 @@ class WhatsAppAdapter:
             if not text:
                 await _safe_send_text(self.port, wa_id, "Please tell me your name.")
                 return True
-            state["name"] = text
+            # "use my WhatsApp name" -> use the display_name_hint stored at
+            # registration time (or the wa_id profile name if available).
+            if low in ("use my whatsapp name", "whatsapp name", "my name"):
+                hint = state.get("display_name_hint") or state.get("wa_profile_name")
+                state["name"] = hint or "WhatsApp user"
+            else:
+                state["name"] = text
             state["step"] = "ask_email"
             session.pending_confirmation = state
             await _safe_send_text(self.port, wa_id, self._ask_question("ask_email", wa_id))
@@ -778,16 +964,48 @@ class WhatsAppAdapter:
                 )
                 return True
             state["email"] = email
+            # Probe whether the email already belongs to a web account: try a
+            # register.  200 = new user (proceed to confirm); 409 = existing
+            # account (switch to OTP-linking flow); other = transient error.
+            probe_payload = {
+                "wa_id": wa_id,
+                "email": email,
+                "first_name": state.get("name", ""),
+                "last_name": state.get("last_name", ""),
+                "role": state.get("role", "buyer"),
+                "display_name_hint": state.get("display_name_hint"),
+            }
+            _probe, probe_status = await self._backend_internal_status(
+                "/internal/whatsapp/register", probe_payload
+            )
+            if probe_status == 409:
+                # Email already registered — send an OTP and ask for it.
+                state["step"] = "verify_email"
+                session.pending_confirmation = state
+                await self._send_email_code(wa_id, email)
+                await _safe_send_text(
+                    self.port, wa_id,
+                    "That email already has an account. I've sent a 6-digit verification "
+                    "code to it — please reply with the code.",
+                )
+                return True
+            # New user (200) or transient error: proceed to confirm as before.
             state["step"] = "confirm"
             session.pending_confirmation = state
-            summary = (
-                f"Please confirm your details:\n"
-                f"Role: {state.get('role', 'buyer')}\n"
-                f"Name: {state.get('name', '')}\n"
-                f"Email: {state.get('email', '')}\n"
-                f"Reply 'yes' to create your account, 'no' to go back, or 'change <field> <value>'."
+            await _safe_send_text(self.port, wa_id, self._ask_question("confirm", wa_id, state))
+            return True
+
+        if step == "verify_email":
+            # Verify the OTP code via the backend; the backend links the wa_id
+            # to the existing account as part of verify.
+            code = text.strip()
+            ok = await self._verify_email_code(wa_id, state.get("email", ""), code)
+            if ok:
+                await self._complete_after_link(session, wa_id, state)
+                return True
+            await _safe_send_text(
+                self.port, wa_id, "That code didn't match — please try again, or say 'cancel'."
             )
-            await _safe_send_text(self.port, wa_id, summary)
             return True
 
         if step == "confirm":
@@ -800,15 +1018,79 @@ class WhatsAppAdapter:
                 await _safe_send_text(self.port, wa_id, self._ask_question("ask_email", wa_id))
                 return True
             # anything else: let the change handler deal with it, else re-ask
-            await _safe_send_text(
-                self.port, wa_id,
-                "Reply 'yes' to create your account, 'no' to go back, or 'change <field> <value>'.",
-            )
+            await _safe_send_text(self.port, wa_id, self._ask_question("confirm", wa_id, state))
             return True
 
         # Unknown step: clear and let the agent take over
         session.pending_confirmation = None
         return False
+
+    async def _send_email_code(self, wa_id: str, email: str) -> bool:
+        """Ask the backend to generate + store an OTP and dispatch the email."""
+        payload = {"wa_id": wa_id, "email": email}
+        result = await self._backend_internal("/internal/whatsapp/email-code/send", payload)
+        return result is not None and result.get("ok", False)
+
+    async def _verify_email_code(self, wa_id: str, email: str, code: str) -> bool:
+        """Verify the email OTP via the backend /internal/whatsapp/email-code/verify
+        endpoint. The backend consumes the code and links the wa_id to the
+        existing user account on success."""
+        try:
+            payload = {"wa_id": wa_id, "email": email, "code": code}
+            result = await self._backend_internal("/internal/whatsapp/email-code/verify", payload)
+            return result is not None and result.get("ok", False)
+        except Exception as exc:
+            logger.warning("email code verify failed: %r", exc)
+            return False
+
+    async def _complete_after_link(self, session, wa_id: str, state: dict) -> None:
+        """After the OTP verified and the wa_id was linked to an existing
+        account: mint a session token, clear onboarding state, and resume the
+        interrupted action (same as _finish_onboarding's tail)."""
+        tok = await self._mint_session_token(wa_id)
+        if tok and await self._validate_token(tok.get("access_token", "")):
+            session.user_token = tok["access_token"]
+            session.user_id = tok["user_id"]
+            session.role = tok["role"]
+        else:
+            session.user_token = None
+            session.user_id = None
+            session.role = None
+        resume = state.get("resume_message")
+        session.pending_confirmation = None
+        await self.sessions.save_session(session)
+        await _safe_send_text(
+            self.port, wa_id, "Your account is linked! Let me continue where we left off."
+        )
+        if resume:
+            await _safe_send_text(self.port, wa_id, f"Continuing: {resume}")
+            agent = self._resolve_agent()
+            if agent is not None:
+                events: list[dict[str, Any]] = []
+                async for ev in agent.run_turn(
+                    session=session, user_message=resume, confirmed_token=None,
+                ):
+                    events.append(ev)
+                renderer = WhatsAppRenderer(self.port, self.config)
+                text_parts: list[str] = []
+                for ev in events:
+                    etype = ev.get("type")
+                    if etype == "text":
+                        c = (ev.get("content", "") or "").strip()
+                        if c:
+                            text_parts.append(c)
+                    elif etype == "ui_directive":
+                        d = ev.get("directive", {})
+                        try:
+                            await renderer.render_and_send(
+                                component=d.get("component", ""),
+                                props=d.get("props", {}) or {},
+                                to=wa_id,
+                            )
+                        except Exception:
+                            pass
+                if text_parts:
+                    await _safe_send_text(self.port, wa_id, truncate_text(" ".join(text_parts)))
 
     async def _finish_onboarding(
         self, session, wa_id: str, port: WhatsAppPort, config: dict
@@ -826,24 +1108,29 @@ class WhatsAppAdapter:
         }
         # Prefer the injected backend client (tests stub this) so register
         # goes through the same service-key path as production.
-        client = self._resolve_backend()
-        reg = None
-        if client is not None and hasattr(client, "call"):
-            try:
-                reg = await client.call(
-                    "POST", "/internal/whatsapp/register",
-                    json_body=payload,
-                    headers={"X-Service-Key": self.config.get("internal_service_key", "")},
-                )
-            except Exception:
-                reg = None
+        # Register via the backend; distinguish 409 (email already has an
+        # account → switch to OTP-linking flow) from other failures.
+        reg, reg_status = await self._backend_internal_status("/internal/whatsapp/register", payload)
+        if reg_status == 409:
+            # Email already belongs to a web account — ask for the OTP.
+            draft["step"] = "verify_email"
+            session.pending_confirmation = draft
+            await self.sessions.save_session(session)
+            await self._send_email_code(wa_id, draft.get("email", ""))
+            await _safe_send_text(
+                port, wa_id,
+                "That email already has an account. I've sent a 6-digit verification "
+                "code to it — please reply with the code.",
+            )
+            return
         if reg is None:
-            reg = await self._backend_internal("/internal/whatsapp/register", payload)
-        if reg is None:
+            # Clear the onboarding state so the user is not trapped on failure.
+            session.pending_confirmation = None
+            await self.sessions.save_session(session)
             await _safe_send_text(
                 port,
                 wa_id,
-                "Sorry, I couldn't create your account right now. Please try again later.",
+                "Sorry, I couldn't create your account right now. You can type 'restart' to try again.",
             )
             return
         tok = await self._mint_session_token(wa_id)
@@ -857,7 +1144,7 @@ class WhatsAppAdapter:
             # looping on "could not validate credentials".
             session.user_token = None
             session.role = None
-            session.user_id = reg.get("user_id")
+            session.user_id = reg.get("user_id") if reg else None
         resume = draft.get("resume_message")
         session.pending_confirmation = None
         await self.sessions.save_session(session)
@@ -905,18 +1192,25 @@ class WhatsAppAdapter:
     def _verify_signature(self, raw_body: bytes, signature_header: str | None) -> bool:
         """X-Hub-Signature-256 = "sha256=" + hex HMAC-SHA256(raw body, app secret).
 
-        Constant-time compare. When no app secret is configured (local dev
-        without Meta), unsigned payloads are accepted so the echo flow works.
+        Constant-time compare. Fails CLOSED when no app secret is configured
+        outside local dev — otherwise anyone could forge a webhook and get a
+        minted session token for any wa_id (including merchants).
         """
         secret = self.config.get("wa_app_secret") or os.getenv("WA_APP_SECRET", "")
         if not secret:
-            return bool(signature_header) or True  # dev mode: accept
+            # Only accept unsigned payloads in explicit local dev (echo mode).
+            if self.config.get("whatsapp_echo_mode") and not self._is_production():
+                return True
+            return False
         if not signature_header:
             return False
         expected = (
             "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
         )
         return hmac.compare_digest(expected, signature_header.strip())
+
+    def _is_production(self) -> bool:
+        return bool(os.getenv("RENDER")) or os.getenv("ENV", "").lower() == "production"
 
     # ------------------------------------------------------------------
     # Router creation
@@ -932,6 +1226,7 @@ class WhatsAppAdapter:
         agent: Any,
         backend_client: Any,
         port: WhatsAppPort | None = None,
+        gate: Any = None,
     ) -> Any:
         """Return a FastAPI Router registered under /webhooks/whatsapp."""
         if port is None:
@@ -947,6 +1242,7 @@ class WhatsAppAdapter:
             agent=agent,
             port=port,
             backend_client=backend_client,
+            gate=gate,
         )
 
         router = APIRouter()

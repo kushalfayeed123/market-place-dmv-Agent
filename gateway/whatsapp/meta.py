@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from .port import (
+    INTERACTIVE_BODY_LIMIT,
     MAX_BUTTONS,
     MAX_LIST_ROWS,
     Button,
@@ -88,7 +89,7 @@ class MetaWhatsAppClient(WhatsAppPort):
                 "type": "interactive",
                 "interactive": {
                     "type": "button",
-                    "body": {"text": truncate_text(body)},
+                    "body": {"text": truncate_text(body, INTERACTIVE_BODY_LIMIT)},
                     "action": {
                         "buttons": [
                             {"type": "reply", "reply": {"id": b.id, "title": b.title}}
@@ -111,14 +112,19 @@ class MetaWhatsAppClient(WhatsAppPort):
                 "type": "interactive",
                 "interactive": {
                     "type": "list",
-                    "body": {"text": truncate_text(body)},
+                    "body": {"text": truncate_text(body, INTERACTIVE_BODY_LIMIT)},
                     "action": {
                         "button": button_text[:20] or "Menu",
                         "sections": [
                             {
                                 "title": s.title,
                                 "rows": [
-                                    {"id": r.id, "title": r.title, "description": r.description}
+                                    # Omit "description" key when it is None so Meta
+                                    # never sees an empty string it might reject.
+                                    {k: v for k, v in (
+                                        ("id", r.id), ("title", r.title),
+                                        ("description", r.description),
+                                    ) if not (k == "description" and v is None)}
                                     for r in s.rows
                                 ],
                             }
@@ -153,7 +159,7 @@ class MetaWhatsAppClient(WhatsAppPort):
                 "type": "interactive",
                 "interactive": {
                     "type": "cta_url",
-                    "body": {"text": truncate_text(body)},
+                    "body": {"text": truncate_text(body, INTERACTIVE_BODY_LIMIT)},
                     "action": {
                         "name": "cta_url",
                         "parameters": {"display_text": title[:20], "url": url},

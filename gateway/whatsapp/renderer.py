@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .port import (
+    MAX_BUTTON_TITLE,
     Button,
     ListRow,
     ListSection,
@@ -53,7 +54,16 @@ def _render_product_card(p: dict) -> SentMessage:
     price = p.get("price", {})
     price_display = price.get("display", format_price(price.get("amount", 0), price.get("currency", "NGN")))
     image_url = p.get("image_url")
-    caption = f"{name}\n{price_display}"
+    # If there's no image, fall back to a text-only message so the product
+    # is still visible to the user (instead of disappearing).
+    if not image_url:
+        caption = f"{name}\n{price_display}" if price_display else name
+        return SentMessage(
+            to="",
+            kind="text",
+            body=caption,
+        )
+    caption = f"{name}\n{price_display}" if price_display else name
     return SentMessage(
         to="",
         kind="image",
@@ -69,13 +79,15 @@ def _render_product_detail(p: dict) -> SentMessage:
 
 
 def _render_product_grid(products: list[dict], show_more: bool = False) -> SentMessage:
-    """Render a ProductGrid list message (max 10 rows).
+    """Render a ProductGrid list message (max 10 rows = 9 + "Show more").
 
     Tolerates KB-doc items (which carry ``title``/``text`` but no ``name``) and
     missing prices so a list is never rejected by Meta for an empty row title.
     """
     rows: list[ListRow] = []
-    for i, p in enumerate(products[:MAX_LIST_ROWS]):
+    # Use 9 rows + "Show more" so the total never exceeds Meta's 10-row limit.
+    limit = MAX_LIST_ROWS - 1  # 9
+    for i, p in enumerate(products[:limit]):
         name = p.get("name") or p.get("title") or f"Product {i + 1}"
         price = p.get("price") if isinstance(p.get("price"), dict) else {}
         meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
@@ -84,37 +96,28 @@ def _render_product_grid(products: list[dict], show_more: bool = False) -> SentM
             price.get("currency") or meta.get("currency") or "NGN",
         )
         row_id = str(p.get("id") or p.get("doc_id") or meta.get("product_id") or f"item-{i}")
-    for i, p in enumerate(products[:MAX_LIST_ROWS]):
-        name = p.get("name") or p.get("title") or f"Product {i + 1}"
-        price = p.get("price") if isinstance(p.get("price"), dict) else {}
-        meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
-        price_display = price.get("display") or format_price(
-            price.get("amount") or meta.get("price_amount") or 0,
-            price.get("currency") or meta.get("currency") or "NGN",
-        )
-        row_id = str(p.get("id") or p.get("doc_id") or meta.get("product_id") or f"item-{i}")
+        # Omit description key when it would be empty (Meta can reject it).
+        desc = f"{price_display}"[:MAX_ROW_DESCRIPTION] if price_display else None
         rows.append(
             ListRow(
                 id=row_id,
                 title=str(name)[:MAX_ROW_TITLE] or f"Product {i + 1}",
-                description=f"{price_display}"[:MAX_ROW_DESCRIPTION],
+                description=desc,
             )
         )
-    if len(products) > MAX_LIST_ROWS:
+    if len(products) > limit:
         show_text = "Show more" if show_more else "See more"
         rows.append(ListRow(id="show_more", title=show_text, description=""))
     total = len(products)
     if total == 0:
-        # No products — don't send an empty list; return None-equivalent text
-        # so the caller (adapter) can skip sending entirely.  We return a text
-        # message with empty body; the adapter will skip empty bodies.
+        # No products — don't send an empty list; return text so the caller
+        # (adapter) can skip sending entirely.
         return SentMessage(to="", kind="text", body="")
     body = f"{total} product{'s' if total != 1 else ''} available:"
-    if not rows:
-        # Nothing renderable as a row (e.g. all KB docs without names) — fall
-        # back to plain text so the user still sees the actual products.
+    # If every row had no renderable data, fall back to plain-text listing.
+    if not any(r.title for r in rows):
         lines = []
-        for i, p in enumerate(products[:MAX_LIST_ROWS]):
+        for i, p in enumerate(products[:limit]):
             nm = p.get("name") or p.get("title") or p.get("text", "")[:40] or f"Product {i + 1}"
             pr = p.get("price") if isinstance(p.get("price"), dict) else {}
             pd = pr.get("display") or ""
@@ -167,6 +170,8 @@ def _render_payment_selection(providers: list[dict]) -> SentMessage:
             btn_title = "Pay on Delivery"
         else:
             btn_title = f"Pay with {name}"
+        # Meta caps button titles at 20 chars; truncate to avoid ValueError.
+        btn_title = btn_title[:MAX_BUTTON_TITLE]
         buttons.append(Button(id=key, title=btn_title))
     body = "Choose a payment method:"
     return SentMessage(to="", kind="buttons", body=body, buttons=buttons)
@@ -189,19 +194,19 @@ def _render_external_store_results(results: list[dict]) -> SentMessage:
     auto-detects URLs in text messages).  When no tracked_url is available the
     store name and title are shown instead.
     """
-    rows: list[ListRow] = []
     lines: list[str] = []
     for r in results[:3]:
         store = r.get("store_name", "")
         title = r.get("product_title", "")
         price = r.get("price_text")
+        # Use price_str only when price is not None and not the literal string "None".
+        price_str = f" – {price}" if price and price != "None" else ""
         tracked = r.get("tracked_url") or r.get("target_url")
-        price_str = f" – {price}" if price else ""
         # Show the store + title; if a tracked URL exists, append it.
         if tracked:
-            lines.append(f"{store}: {title} – {price} (link: {tracked})")
+            lines.append(f"{store}: {title}{price_str} (link: {tracked})")
         else:
-            lines.append(f"{store}: {title}" + (f" – {price}" if price else ""))
+            lines.append(f"{store}: {title}" + price_str)
     disclaimer = "These sellers are outside Markto. Markto's payment protection does not apply. Check prices and availability on the seller's site."
     body = "External results:"
     if not lines:
@@ -226,6 +231,9 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     # Extract common props
     text = props.get("text", "")
     items = props.get("items", [])
+    # The agent may use "products" instead of "items" for ProductGrid.
+    products_list = props.get("products", [])
+    grid_items = items if items else (products_list if isinstance(products_list, list) else [])
     results = props.get("results", [])  # ExternalStoreResults uses `results`, not `items`
     product = props.get("product")
     product_id = props.get("product_id")
@@ -236,7 +244,7 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     show_more = props.get("show_more", False)
 
     if component == "ProductGrid":
-        return _render_product_grid(items or [], show_more=show_more)
+        return _render_product_grid(grid_items or [], show_more=show_more)
     if component in ("ProductCard", "ProductDetail"):
         if product:
             return _render_product_card(product)

@@ -351,6 +351,13 @@ async def lifespan(app: FastAPI):
 
         app.state.whatsapp_adapter._agent_factory = _get_agent
         app.state.whatsapp_adapter._backend_factory = _get_backend
+
+        def _get_gate():
+            gate = app.state.get_gate()
+            app.state.gate = gate
+            return gate
+
+        app.state.whatsapp_adapter._gate_factory = _get_gate
         logger.info("WhatsApp adapter initialised (provider=%s, echo=%s)", config["wa_provider"], config["whatsapp_echo_mode"])
 
     tasks = [
@@ -429,6 +436,8 @@ def create_app() -> FastAPI:
                 redis_client=app.state.redis, namespace=config["agent_namespace"], ttl=config["confirmed_token_ttl"]
             )
         return app.state.gate
+
+    app.state.get_gate = get_gate
 
     def get_debug_tracer():
         if app.state.debug_tracer is None:

@@ -46,22 +46,49 @@ def make_config(**over):
 
 
 class FakeBackend:
-    """Stand-in for BackendClient; records calls, returns canned responses."""
+    """Stand-in for BackendClient; records calls, returns canned responses.
 
-    def __init__(self, lookup_found=False):
+    ``register_conflict`` makes register raise a 409-style ToolError so tests
+    can exercise the OTP-linking path.  ``otp_code`` is the code the fake
+    email-code/verify endpoint accepts.
+    """
+
+    def __init__(self, lookup_found=False, register_conflict=False, otp_code="123456"):
         self.calls = []
         self.lookup_found = lookup_found
+        self.register_conflict = register_conflict
+        self.otp_code = otp_code
+        self.otp_sent_for = None  # (wa_id, email) the code was sent to
+        self.linked = False
 
     async def call(self, method, path, **kwargs):
+        from mcp_server.backend_client import ToolError
+
         self.calls.append((method, path, kwargs))
         if "identity/lookup" in path:
             if self.lookup_found:
                 return {"found": True, "user_id": "u1", "role": "buyer", "opted_out": False}
             return {"found": False}
         if "register" in path:
+            if self.register_conflict:
+                raise ToolError("Conflict", error_kind="conflict", status_code=409)
             return {"user_id": "u-new", "created": True}
+        if "email-code/send" in path:
+            body = kwargs.get("json_body") or {}
+            self.otp_sent_for = (body.get("wa_id"), body.get("email"))
+            return {"ok": True}
+        if "email-code/verify" in path:
+            body = kwargs.get("json_body") or {}
+            if body.get("code") == self.otp_code and body.get("email") == (self.otp_sent_for or (None, None))[1]:
+                self.linked = True
+                self.lookup_found = True  # after linking, identity lookup finds the user
+                return {"ok": True}
+            return {"ok": False, "detail": "Code does not match"}
         if "session-token" in path:
-            return {"access_token": "tok-123", "expires_in": 900, "user_id": "u-new", "role": "buyer"}
+            if self.lookup_found or not self.register_conflict:
+                return {"access_token": "tok-123", "expires_in": 900, "user_id": "u-new", "role": "buyer"}
+            # Not linked yet — 404
+            raise ToolError("Not found", error_kind="not_found", status_code=404)
         return {}
 
 

@@ -14,6 +14,9 @@ import abc
 from dataclasses import dataclass, field
 
 MAX_TEXT_LENGTH = 4096
+# Interactive message bodies (buttons, lists, CTA) are capped at 1024 by Meta,
+# not 4096 — only plain text messages get the full 4096.
+INTERACTIVE_BODY_LIMIT = 1024
 MAX_BUTTONS = 3
 MAX_BUTTON_TITLE = 20
 MAX_LIST_ROWS = 10
@@ -35,12 +38,12 @@ class Button:
 class ListRow:
     id: str
     title: str
-    description: str = ""
+    description: str | None = None  # None = omit the key (Meta can reject empty "")
 
     def __post_init__(self):
         if len(self.title) > MAX_ROW_TITLE:
             raise ValueError(f"row title too long ({len(self.title)} > {MAX_ROW_TITLE})")
-        if len(self.description) > MAX_ROW_DESCRIPTION:
+        if self.description is not None and len(self.description) > MAX_ROW_DESCRIPTION:
             raise ValueError(f"row description too long ({len(self.description)} > {MAX_ROW_DESCRIPTION})")
 
 

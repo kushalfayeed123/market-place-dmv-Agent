@@ -142,27 +142,44 @@ def _is_allowed(url: str) -> bool:
     return True
 
 
+import re as _re
+
+
 def _contains_prohibited(query: str) -> bool:
+    """Check for prohibited categories using word boundaries so "drugstore",
+    "hackathon", "firecracker" and "gunmetal" are not blocked."""
     q = query.lower()
-    return any(cat in q for cat in PROHIBITED_CATEGORIES)
+    for cat in PROHIBITED_CATEGORIES:
+        if _re.search(rf"\b{_re.escape(cat)}\b", q):
+            return True
+    return False
 
 
-def _mentions_city(item: dict[str, Any], city: str) -> bool:
+def _mentions_city(result: ExternalResult, city: str) -> bool:
     """Return True if the result mentions the requested city name (case-insensitive)."""
     city_l = city.lower()
-    title = (result.get("title") or "").lower()
-    snippet = (result.get("snippet") or "").lower()
-    url = _domain_of(result.get("target_url", "")) or ""
+    title = (result.product_title or "").lower()
+    snippet = (result.snippet or "").lower()
+    url = _domain_of(result.target_url or "") or ""
     return city_l in title or city_l in snippet or city_l in url
 
 def _normalise_serper_item(item: dict[str, Any], rank: int, city_token: str | None = None) -> ExternalResult | None:
     """Convert one Serper result item to ExternalResult, or None if unusable."""
-    url = item.get("link") or item.get("url") or ""
+    # Places results carry `website` instead of `link`.
+    url = item.get("link") or item.get("url") or item.get("website") or ""
+    # Shopping results often use google.com redirect URLs; unwrap the real target
+    # when present so they are not dropped by the google.com denylist entry.
+    if url and _domain_of(url) == "google.com":
+        unwrapped = item.get("link") or item.get("url") or ""
+        if unwrapped and unwrapped != url:
+            url = unwrapped
     if not url or not _is_allowed(url):
         return None
     title = item.get("title", "") or ""
     snippet = item.get("snippet", "") or ""
-    price = item.get("price") or item.get("priceText") or item.get("sellersResults", {}).get("price") if isinstance(item.get("sellersResults"), dict) else None
+    price = item.get("price") or item.get("priceText") or (
+        (sr := item.get("sellersResults")) and sr.get("price") if isinstance(sr, dict) else None
+    )
     if not price and isinstance(item.get("richSnippet"), dict):
         price = item.get("richSnippet", {}).get("price")
     domain = _domain_of(url)
@@ -242,8 +259,9 @@ class SerperSearchClient(SearchPort):
                 items.extend(bucket)
         results: list[ExternalResult] = []
         seen_domains: set[str] = set()
+        city_token = _location_city_token(location) if location else None
         for rank, item in enumerate(items):
-            r = _normalise_serper_item(item, rank)
+            r = _normalise_serper_item(item, rank, city_token=city_token)
             if r is None:
                 continue
             if r.store_domain in seen_domains:
@@ -267,8 +285,9 @@ class SerperSearchClient(SearchPort):
                 items.extend(bucket)
         results: list[ExternalResult] = []
         seen_domains: set[str] = set()
+        city_token = _location_city_token(location) if location else None
         for rank, item in enumerate(items):
-            r = _normalise_serper_item(item, rank)
+            r = _normalise_serper_item(item, rank, city_token=city_token)
             if r is None:
                 continue
             if r.store_domain in seen_domains:
