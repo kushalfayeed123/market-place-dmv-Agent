@@ -38,6 +38,14 @@ ONBOARDING_TIMEOUT_SECONDS = 15 * 60
 # so the state machine cannot be short-circuited.
 ONBOARDING_EDITABLE_FIELDS = {"name", "email", "role"}
 
+# Phrases that trigger a full wipe of the user's channel state ("forget me").
+FORGET_COMMANDS = {
+    "forget me", "wipe my data", "delete my data", "erase my data",
+    "forget my account", "delete my account", "wipe my account",
+}
+# Phrases that opt the number out of notifications (kept but flagged).
+OPT_OUT_COMMANDS = {"opt out", "unsubscribe", "stop notifications", "stop all"}
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -456,6 +464,23 @@ class WhatsAppAdapter:
         # authentication (passwordless account creation) only happens
         # when they try to place an order.
         user_message = _extract_user_message(msg)
+        low_msg = (user_message or "").strip().lower()
+
+        # â”€â”€ 4a. Forget-me / opt-out commands: handled BEFORE anything else so
+        # they work even mid-onboarding or while opted out.
+        if low_msg in FORGET_COMMANDS:
+            await self._wipe_user_state(wa_id, session_id)
+            return Response(status_code=200)
+        if low_msg in OPT_OUT_COMMANDS:
+            await self._backend_internal("/internal/whatsapp/opt-out", {"wa_id": wa_id})
+            await self.sessions.delete_session(session_id)
+            await _safe_send_text(
+                self.port, wa_id,
+                "You have been opted out and your chat history here was cleared. "
+                "Reply START anytime to re-enable notifications.",
+            )
+            return Response(status_code=200)
+
         identity = None
         # If we already have a token, check it is still valid (handles expiry:
         # the backend issues ~15 min tokens; once expired /auth/me 401s and we
@@ -482,11 +507,16 @@ class WhatsAppAdapter:
                 identity = None
             if identity and identity.get("found"):
                 if identity.get("opted_out"):
-                    await _safe_send_text(
-                        self.port, wa_id,
-                        "You have opted out. Reply START to re-enable notifications.",
-                    )
-                    return Response(status_code=200)
+                    if low_msg == "start":
+                        # Re-enable notifications and continue normally.
+                        await self._backend_internal("/internal/whatsapp/opt-in", {"wa_id": wa_id})
+                        await _safe_send_text(self.port, wa_id, "Notifications re-enabled — welcome back!")
+                    else:
+                        await _safe_send_text(
+                            self.port, wa_id,
+                            "You have opted out. Reply START to re-enable notifications.",
+                        )
+                        return Response(status_code=200)
                 try:
                     token_info = await asyncio.wait_for(self._mint_session_token(wa_id), timeout=4.0)
                 except Exception:
@@ -1030,6 +1060,42 @@ class WhatsAppAdapter:
         payload = {"wa_id": wa_id, "email": email}
         result = await self._backend_internal("/internal/whatsapp/email-code/send", payload)
         return result is not None and result.get("ok", False)
+
+    async def _wipe_user_state(self, wa_id: str, session_id: str) -> None:
+        """Erase all channel state for this wa_id: backend WhatsApp link +
+        pending OTPs, the Redis session (history, cart, onboarding state,
+        token), the per-user lock, and any confirmation-gate tokens."""
+        # 1. Backend: delete the WhatsAppIdentity row + OTP codes (best-effort).
+        try:
+            await self._backend_internal("/internal/whatsapp/forget", {"wa_id": wa_id})
+        except Exception as exc:
+            logger.warning("forget backend call failed: %r", exc)
+        # 2. Agent-side Redis: session, lock, OTP keys, gate tokens.
+        try:
+            await self.sessions.delete_session(session_id)
+        except Exception:
+            pass
+        try:
+            await self.redis.delete(_lock_key(wa_id))
+        except Exception:
+            pass
+        ns = getattr(self.sessions, "_ns", "agent")
+        wa_hash = hashlib.sha256(wa_id.encode()).hexdigest()
+        patterns = [
+            f"wa:email:otp:{wa_hash}:*",
+            f"{ns}:confirmed_token:{session_id}:*",
+        ]
+        for pat in patterns:
+            try:
+                async for key in self.redis.scan_iter(match=pat):
+                    await self.redis.delete(key)
+            except Exception:
+                pass
+        await _safe_send_text(
+            self.port, wa_id,
+            "Done — I've erased your chat history here and unlinked this number from "
+            "your account. Send any message to start fresh.",
+        )
 
     async def _verify_email_code(self, wa_id: str, email: str, code: str) -> bool:
         """Verify the email OTP via the backend /internal/whatsapp/email-code/verify

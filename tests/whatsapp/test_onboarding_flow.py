@@ -317,3 +317,93 @@ async def test_otp_flow_cancel_escapes_onboarding():
     sess2 = await sessions.get_session(sid)
     assert sess2.pending_confirmation is None
     assert any("cancel" in m.body.lower() for m in port.sent)
+
+
+# ── Forget-me / opt-out ────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_forget_me_wipes_session_and_unlinks():
+    """'forget me' must delete the Redis session, call the backend forget
+    endpoint, and confirm to the user — even mid-onboarding."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=True)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000077777"
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.create_session()
+    sess.session_id = sid
+    sess.user_token = "tok-123"
+    sess.pending_confirmation = {"step": "ask_name", "wa_id": wa}  # mid-onboarding
+    await sessions.save_session(sess)
+    # Also plant an OTP key + a gate token to prove they are wiped.
+    wa_hash = hashlib.sha256(wa.encode()).hexdigest()
+    await redis_client.set(f"wa:email:otp:{wa_hash}:abc", "123456", ex=600)
+    await redis_client.set(f"test:confirmed_token:{sid}:1:initiate_checkout", "tok", ex=300)
+
+    port.sent.clear()
+    await post(app, "fg1", wa, "forget me")
+
+    assert backend.forgotten is True, "backend /forget must be called"
+    assert await sessions.get_session(sid) is None, "session must be deleted"
+    assert await redis_client.exists(f"wa:email:otp:{wa_hash}:abc") == 0
+    assert await redis_client.exists(f"test:confirmed_token:{sid}:1:initiate_checkout") == 0
+    assert any("erased" in m.body.lower() or "unlinked" in m.body.lower() for m in port.sent), \
+        [m.body for m in port.sent]
+    assert agent.calls == 0, "agent must not run for a forget command"
+
+
+@pytest.mark.asyncio
+async def test_opted_out_start_reenables():
+    """An opted-out user gets the opt-out notice, and replying START clears
+    the flag via the backend and lets the turn continue."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=True)
+    backend.opted_out = True  # simulate opted-out identity
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000066666"
+
+    # 1. Any message while opted out -> notice, no agent turn
+    port.sent.clear()
+    await post(app, "oo1", wa, "hello")
+    assert any("opted out" in m.body.lower() for m in port.sent)
+    assert agent.calls == 0
+
+    # 2. START -> opt-in called, welcome back, agent runs
+    port.sent.clear()
+    await post(app, "oo2", wa, "START")
+    assert backend.opted_out is False, "opt-in endpoint must have been called"
+    assert any("re-enabled" in m.body.lower() or "welcome back" in m.body.lower() for m in port.sent)
+    assert agent.calls == 1, "after START the turn should proceed to the agent"
+
+
+@pytest.mark.asyncio
+async def test_opt_out_command_sets_flag_and_clears_session():
+    """'unsubscribe' must call backend opt-out and delete the local session."""
+    redis_client = fakeredis.FakeRedis(decode_responses=True)
+    port = FakeWhatsAppClient()
+    agent = NoTurnAgent()
+    backend = FakeBackend(lookup_found=True)
+    app, adapter = make_app(make_config(whatsapp_echo_mode=False), redis_client, port, agent, backend)
+
+    wa = "2348000055555"
+    import hashlib
+    sessions = SessionStore(redis_client=redis_client, namespace="test")
+    sid = "wa-" + hashlib.sha256(("session:" + wa).encode()).hexdigest()[:32]
+    sess = await sessions.create_session()
+    sess.session_id = sid
+    await sessions.save_session(sess)
+
+    port.sent.clear()
+    await post(app, "optout1", wa, "unsubscribe")
+    assert backend.opted_out is True
+    assert await sessions.get_session(sid) is None
+    assert any("opted out" in m.body.lower() for m in port.sent)
+    assert agent.calls == 0

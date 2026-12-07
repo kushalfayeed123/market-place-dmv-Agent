@@ -60,6 +60,8 @@ class FakeBackend:
         self.otp_code = otp_code
         self.otp_sent_for = None  # (wa_id, email) the code was sent to
         self.linked = False
+        self.forgotten = False
+        self.opted_out = False
 
     async def call(self, method, path, **kwargs):
         from mcp_server.backend_client import ToolError
@@ -67,7 +69,7 @@ class FakeBackend:
         self.calls.append((method, path, kwargs))
         if "identity/lookup" in path:
             if self.lookup_found:
-                return {"found": True, "user_id": "u1", "role": "buyer", "opted_out": False}
+                return {"found": True, "user_id": "u1", "role": "buyer", "opted_out": self.opted_out}
             return {"found": False}
         if "register" in path:
             if self.register_conflict:
@@ -77,6 +79,16 @@ class FakeBackend:
             body = kwargs.get("json_body") or {}
             self.otp_sent_for = (body.get("wa_id"), body.get("email"))
             return {"ok": True}
+        if "forget" in path:
+            self.forgotten = True
+            self.lookup_found = False  # identity deleted
+            return {"ok": True, "forgotten": True}
+        if "opt-out" in path:
+            self.opted_out = True
+            return {"ok": True, "opted_out": True}
+        if "opt-in" in path:
+            self.opted_out = False
+            return {"ok": True, "opted_out": False}
         if "email-code/verify" in path:
             body = kwargs.get("json_body") or {}
             if body.get("code") == self.otp_code and body.get("email") == (self.otp_sent_for or (None, None))[1]:
