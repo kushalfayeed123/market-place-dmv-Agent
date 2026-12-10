@@ -499,6 +499,8 @@ class WhatsAppAdapter:
                     session.user_token = token_info["access_token"]
                     session.user_id = token_info["user_id"]
                     session.role = token_info["role"]
+                    if token_info.get("merchant_id"):
+                        session.merchant_id = token_info["merchant_id"]
         if not session.user_token and not self.config.get("whatsapp_echo_mode"):
             try:
                 # Bound the lookup so a slow backend never blocks the turn.
@@ -529,6 +531,12 @@ class WhatsAppAdapter:
                     session.user_token = token_info["access_token"]
                     session.user_id = token_info["user_id"]
                     session.role = token_info["role"]
+                    # Cache the merchant id (Merchant.owner_user_id == user id) so
+                    # merchant-scoped tools always get the right id.
+                    if token_info.get("merchant_id"):
+                        session.merchant_id = token_info["merchant_id"]
+                    elif identity and identity.get("merchant_id"):
+                        session.merchant_id = identity["merchant_id"]
         # Unknown / unreachable backend: continue anonymously. Browsing
         # the catalogue does not require auth; checkout will trigger
         # the SignInPrompt directive and onboarding starts then.
@@ -1118,6 +1126,8 @@ class WhatsAppAdapter:
             session.user_token = tok["access_token"]
             session.user_id = tok["user_id"]
             session.role = tok["role"]
+            if tok.get("merchant_id"):
+                session.merchant_id = tok["merchant_id"]
         else:
             session.user_token = None
             session.user_id = None
@@ -1204,6 +1214,8 @@ class WhatsAppAdapter:
             session.user_token = tok["access_token"]
             session.user_id = tok["user_id"]
             session.role = tok["role"]
+            if tok.get("merchant_id"):
+                session.merchant_id = tok["merchant_id"]
         else:
             # Account was created/linked but the token is missing or rejected:
             # stay anonymous so the sign-in gate can re-run cleanly instead of

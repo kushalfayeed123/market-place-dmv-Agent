@@ -875,6 +875,26 @@ class Agent:
 
     # ------------------------------------------------------------------ tools
 
+    async def _resolve_merchant_id_for_user(self, session: Session) -> str | None:
+        """Resolve the merchant id for the signed-in user via the backend
+        (GET /merchants/by-owner/{user_id}); the Merchant row whose
+        owner_user_id == user_id carries the real merchant id.  Cached on the
+        session.  Returns None when the user owns no merchant."""
+        if not session.user_id or not session.token:
+            return None
+        try:
+            body = await self._client.call(
+                "GET", "/merchants/by-owner/{user_id}",
+                token=normalize_token(session.token),
+                path_params={"user_id": str(session.user_id)},
+                correlation_id=session.session_id,
+            )
+            if isinstance(body, dict) and body.get("id"):
+                return str(body["id"])
+        except Exception as exc:
+            logger.warning("resolve merchant id for user failed: %r", exc)
+        return None
+
     async def _execute_tool(
         self, tool_name: str, args: dict[str, Any], session: Session, turn_id: int,
     ) -> dict[str, Any]:
@@ -941,6 +961,32 @@ class Agent:
                 # Apply default values from TOOL_PARAMETERS so omitted optional
                 # params (e.g. process_payment.provider) reach the backend.
                 _apply_tool_defaults(tool_name, args)
+                # Merchant-scoped tools: never let the model pass a wrong merchant id.
+                # If the path needs {merchant_id} and the model omitted it (or passed
+                # something bogus), resolve it from the session's cached merchant id
+                # (Merchant.owner_user_id == session.user_id).  A user id is NOT a
+                # merchant id, so if the model passed the user id we replace it.
+                if "{merchant_id}" in meta.path:
+                    mid = args.get("merchant_id")
+                    if not mid or mid == session.user_id:
+                        resolved = getattr(session, "merchant_id", None)
+                        if not resolved and session.user_id and session.token:
+                            resolved = await self._resolve_merchant_id_for_user(session)
+                            if resolved:
+                                session.merchant_id = resolved
+                        if resolved:
+                            args["merchant_id"] = resolved
+                        elif not mid:
+                            return {
+                                "status": "error",
+                                "tool_name": tool_name,
+                                "message": "I couldn't determine your merchant id. Please complete merchant onboarding first.",
+                                "error_kind": "validation_error",
+                            }
+                if tool_name == "get_merchant_by_owner":
+                    # user_id is optional — default to the signed-in user.
+                    if not args.get("user_id") and session.user_id:
+                        args["user_id"] = session.user_id
                 if tool_name == "initiate_checkout":
                     cart_items = session.get_cart().get("items", [])
                     if not cart_items:

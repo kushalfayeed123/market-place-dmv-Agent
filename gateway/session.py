@@ -28,6 +28,9 @@ class Session:
         self.user_token = user_token
         self.user_id = user_id
         self.role = role
+        # Merchant id resolved from Merchant.owner_user_id == user_id.  Cached so
+        # merchant-scoped tools never receive a wrong/guessed merchant id.
+        self.merchant_id: str | None = None
         self.turn_counter: int = 0
         self._cart: dict = {"items": []}
         self.history: list[dict[str, str]] = []
@@ -76,6 +79,7 @@ class Session:
             "user_token": self.user_token,
             "user_id": self.user_id,
             "role": self.role,
+            "merchant_id": self.merchant_id,
             "turn_counter": self.turn_counter,
             "cart": self._cart,
             "history": self.history,
@@ -92,6 +96,7 @@ class Session:
             user_id=data.get("user_id"),
             role=data.get("role"),
         )
+        s.merchant_id = data.get("merchant_id")
         s.turn_counter = data.get("turn_counter", 0)
         s._cart = data.get("cart", {"items": []})
         s.history = list(data.get("history", []))[-HISTORY_LIMIT:]

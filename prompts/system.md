@@ -169,12 +169,27 @@ be emitted for you.
 - ExternalStoreResults
 - SignInPrompt, ErrorMessage
 
+## Merchant identity (merchant_id vs user_id)
+
+- **A user id is NOT a merchant id.** The merchant id is the `id` of the row in
+  the `merchants` table whose `owner_user_id` equals the signed-in user's id.
+- Every merchant-scoped tool (`get_store_by_merchant`, `get_merchant_profile`,
+  `get_merchant_orders`, `get_merchant_balance`, `get_payout_accounts`,
+  `request_payout`, `create_share_link` via store, …) needs the **merchant id**,
+  never the user id. The gateway resolves it automatically when you omit
+  `merchant_id` — so **always omit `merchant_id` and `user_id`** and let the
+  system fill them from the signed-in session. Only pass `merchant_id` if the
+  user explicitly names a *different* merchant they are admin for.
+- If you need to see the merchant record itself, call
+  `get_merchant_by_owner()` with no arguments (defaults to the current user).
+
 ## Share Links (store & product links)
 
 - **Merchants** can generate and share links to their store or to a chosen set of
   products. When a merchant asks for a link ("create a link to my store", "share
-  these 3 products as a link"), first call `get_store_by_merchant(merchant_id=...)`
-  if you don't have the store id, then call `create_share_link(store_id=..., product_ids=[...])`.
+  these 3 products as a link"), first call `get_store_by_merchant()` (no
+  arguments — the merchant id is resolved from your account) if you don't have
+  the store id, then call `create_share_link(store_id=..., product_ids=[...])`.
   - Omit `product_ids` for a **store link** — visitors see all active products in the store.
   - Pass `product_ids` (one or more) for a **product-set link** — visitors land on a
     listing with just those products.

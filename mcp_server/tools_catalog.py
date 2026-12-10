@@ -359,7 +359,28 @@ GET_STORE_BY_MERCHANT = ToolMeta(
     risk_tier=RiskTier.READ_ONLY,
     requires_confirmation=False,
     visible_to=frozenset({"merchant_owner", "merchant_staff", "platform_admin"} ),
-    description="Get the store for a merchant. Read-only, merchant-scoped.",
+    description=(
+        "Get the store(s) for a merchant. Read-only, merchant-scoped. "
+        "merchant_id is OPTIONAL — when omitted the gateway resolves it from the "
+        "signed-in user's merchant (Merchant.owner_user_id == user id). Never pass "
+        "a user id as the merchant id."
+    ),
+)
+
+GET_MERCHANT_BY_OWNER = ToolMeta(
+    name="get_merchant_by_owner",
+    method="GET",
+    path="/merchants/by-owner/{user_id}",
+    risk_tier=RiskTier.READ_ONLY,
+    requires_confirmation=False,
+    visible_to=frozenset({"merchant_owner", "merchant_staff", "platform_admin"}),
+    description=(
+        "Resolve the merchant owned by a user: Merchant row where "
+        "owner_user_id == user_id; the returned `id` is the merchant_id used by "
+        "all merchant-scoped tools. user_id is OPTIONAL — when omitted the gateway "
+        "uses the signed-in user's id. Use this to get the correct merchant id "
+        "before calling get_store_by_merchant or any /merchants/{merchant_id} tool."
+    ),
 )
 
 # ── Payout account tools ──
@@ -495,6 +516,7 @@ ALL_TOOLS: tuple[ToolMeta, ...] = (
     GET_MERCHANT_PROFILE,
     LIST_MERCHANTS,
     GET_STORE_BY_MERCHANT,
+    GET_MERCHANT_BY_OWNER,
     CREATE_SHARE_LINK,
     RESOLVE_SHARE_LINK,
     GET_PAYOUT_ACCOUNTS,
@@ -689,8 +711,13 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "list_merchants": {"type": "object", "properties": {}, "required": []},
     "get_store_by_merchant": {
         "type": "object",
-        "properties": {"merchant_id": {"type": "string", "description": "The merchant id."}},
-        "required": ["merchant_id"],
+        "properties": {"merchant_id": {"type": "string", "description": "The merchant id. Optional — resolved from the signed-in user's merchant when omitted. NEVER pass a user id here."}},
+        "required": [],
+    },
+    "get_merchant_by_owner": {
+        "type": "object",
+        "properties": {"user_id": {"type": "string", "description": "The owner user id. Optional — defaults to the signed-in user's id."}},
+        "required": [],
     },
     "create_share_link": {
         "type": "object",
