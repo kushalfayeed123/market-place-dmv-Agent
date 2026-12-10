@@ -310,7 +310,42 @@ CREATE_PRODUCT = ToolMeta(
     risk_tier=RiskTier.MEDIUM,
     requires_confirmation=False,
     visible_to=frozenset({"merchant_owner", "merchant_staff", "platform_admin"}),
-    description="Create a new product. Medium risk — mutating, non-financial.",
+    description=(
+        "Create a new product. Medium risk — mutating, non-financial. "
+        "Omit merchant_id/store_id — resolved from the signed-in merchant. "
+        "For digital products set fulfillment_type='digital'; the file itself is "
+        "uploaded separately via upload_product_file."
+    ),
+)
+
+# Media upload tools — the gateway fetches the WhatsApp media bytes itself and
+# POSTs them as multipart to the backend, so the model never handles bytes.
+UPLOAD_PRODUCT_IMAGE = ToolMeta(
+    name="upload_product_image",
+    method="UPLOAD",  # special: multipart file upload handled by the gateway
+    path="/catalog/products/{product_id}/images",
+    risk_tier=RiskTier.MEDIUM,
+    requires_confirmation=False,
+    visible_to=frozenset({"merchant_owner", "merchant_staff", "platform_admin"}),
+    description=(
+        "Attach the product image the user just sent on WhatsApp to a product. "
+        "Read-only on the model side: the gateway fetches the inbound media and "
+        "uploads it; the model only supplies product_id."
+    ),
+)
+
+UPLOAD_PRODUCT_FILE = ToolMeta(
+    name="upload_product_file",
+    method="UPLOAD",  # special: multipart file upload handled by the gateway
+    path="/catalog/product-file-upload",
+    risk_tier=RiskTier.MEDIUM,
+    requires_confirmation=False,
+    visible_to=frozenset({"merchant_owner", "platform_admin"}),
+    description=(
+        "Attach the digital file the user just sent on WhatsApp to a digital "
+        "product (fulfillment_type='digital'). The gateway uploads the inbound "
+        "document; the model only supplies product_id and fulfillment."
+    ),
 )
 
 UPDATE_INVENTORY = ToolMeta(
@@ -526,6 +561,8 @@ ALL_TOOLS: tuple[ToolMeta, ...] = (
     DELETE_PAYOUT_ACCOUNT,
     GET_MERCHANT_KYC_STATUS,
     CREATE_PRODUCT,
+    UPLOAD_PRODUCT_IMAGE,
+    UPLOAD_PRODUCT_FILE,
     UPDATE_INVENTORY,
     REVIEW_KYC,
     REQUEST_PAYOUT,
@@ -778,6 +815,19 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "status": {"type": "string", "description": "draft, active, or suspended."},
         },
         "required": ["title"],
+    },
+    "upload_product_image": {
+        "type": "object",
+        "properties": {"product_id": {"type": "string", "description": "The product to attach the image to. Uses the image the user just sent on WhatsApp."}},
+        "required": ["product_id"],
+    },
+    "upload_product_file": {
+        "type": "object",
+        "properties": {
+            "product_id": {"type": "string", "description": "The digital product to attach the file to."},
+            "fulfillment": {"type": "string", "description": "Must be 'digital'.", "default": "digital"},
+        },
+        "required": ["product_id"],
     },
     "update_inventory": {
         "type": "object",

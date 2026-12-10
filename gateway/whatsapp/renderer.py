@@ -7,8 +7,11 @@ from tool results; raw minor-unit integers are never echoed.
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger("gateway.whatsapp.renderer")
 
 from .port import (
     MAX_BUTTON_TITLE,
@@ -333,3 +336,26 @@ class WhatsAppRenderer:
         if msg.kind == "text" and not (msg.body or "").strip():
             return
         await send_via_port(self.port, to, msg)
+        # ProductGrid: also send each product's image (up to a small cap) so the
+        # user sees the actual product photos on WhatsApp, not just a text list.
+        if component == "ProductGrid":
+            items = props.get("items") or props.get("products") or []
+            if isinstance(items, list):
+                sent_images = 0
+                for p in items:
+                    if not isinstance(p, dict):
+                        continue
+                    image_url = p.get("image_url") or (p.get("urls") or [None])[0]
+                    if not image_url:
+                        continue
+                    name = p.get("name") or p.get("title") or ""
+                    price = p.get("price") if isinstance(p.get("price"), dict) else {}
+                    price_display = price.get("display", "")
+                    caption = name + (f"\n{price_display}" if price_display else "")
+                    try:
+                        await self.port.send_image(to=to, image_url=image_url, caption=caption[:1024] or None)
+                        sent_images += 1
+                    except Exception as exc:
+                        logger.warning("WA product image send failed: %r", exc)
+                    if sent_images >= 5:  # keep the chat readable
+                        break

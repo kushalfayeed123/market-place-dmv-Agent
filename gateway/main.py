@@ -358,6 +358,16 @@ async def lifespan(app: FastAPI):
             return gate
 
         app.state.whatsapp_adapter._gate_factory = _get_gate
+
+        # Give the agent a media fetcher so UPLOAD tools (product image / digital
+        # file) can pull WhatsApp media bytes via the Meta port.
+        def _wire_media_fetcher():
+            agent = _get_agent()
+            if agent is not None and getattr(agent, "_media_fetcher", None) is None:
+                agent._media_fetcher = wa_port.fetch_media
+            return agent
+
+        _get_agent = _wire_media_fetcher  # noqa: F811 — wrap the factory
         logger.info("WhatsApp adapter initialised (provider=%s, echo=%s)", config["wa_provider"], config["whatsapp_echo_mode"])
 
     tasks = [

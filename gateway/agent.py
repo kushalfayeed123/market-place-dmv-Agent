@@ -211,12 +211,17 @@ class Agent:
         vector_namespace: str = "agent",
         vector_store: Any | None = None,
         knowledge_service: Any | None = None,
+        media_fetcher: Any | None = None,
     ):
         self._client = backend_client
         self._gate = gate
         self._model = model_backend
         self._debug = debug_tracer
         self._system_prompt = system_prompt
+        # media_fetcher: async callable (media_id) -> (bytes, content_type) used
+        # by the UPLOAD tools to pull WhatsApp media bytes before uploading to
+        # the backend.  Injected by the gateway (the WhatsApp port).
+        self._media_fetcher = media_fetcher
         # KnowledgeService: the versioned Redis vector index. Used for policies, FAQs and
         # as a recall helper; product questions are always answered from the live catalog.
         self._knowledge_service = knowledge_service
@@ -875,6 +880,127 @@ class Agent:
 
     # ------------------------------------------------------------------ tools
 
+    async def _exec_upload_tool(
+        self, tool_name: str, args: dict[str, Any], session: Session,
+    ) -> dict[str, Any]:
+        """Handle UPLOAD-method tools (upload_product_image / upload_product_file).
+
+        The model never sees media bytes: the adapter stashed the inbound
+        WhatsApp media descriptor on ``session.inbound_media``; here we fetch
+        the bytes via the injected media_fetcher and POST them as multipart to
+        the backend.  Guardrails: merchant role only, image kind for image
+        upload, document kind + fulfillment=digital for file upload, size cap.
+        """
+        from mcp_server.tools_catalog import BY_NAME
+
+        meta = BY_NAME[tool_name]
+        # Role guardrail — only merchants/admins may upload product media.
+        if session.role not in ("merchant_owner", "merchant_staff", "platform_admin"):
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": "Only merchants can add product media.",
+                "error_kind": "permission_denied",
+            }
+        media = getattr(session, "inbound_media", None)
+        if not media or not media.get("media_id"):
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": "I don't see an attachment in your last message — please send the photo/file first, then ask me to attach it.",
+                "error_kind": "validation_error",
+            }
+        if self._media_fetcher is None:
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": "Media upload isn't available on this channel right now.",
+                "error_kind": "backend_unreachable",
+            }
+        # Kind guardrails.
+        if tool_name == "upload_product_image" and media.get("kind") != "image":
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": "The last message wasn't a photo — please send an image.",
+                "error_kind": "validation_error",
+            }
+        if tool_name == "upload_product_file":
+            if media.get("kind") not in ("document", "audio", "video"):
+                return {
+                    "status": "error", "tool_name": tool_name,
+                    "message": "The last message wasn't a file — please send the document.",
+                    "error_kind": "validation_error",
+                }
+            args.setdefault("fulfillment", "digital")
+
+        # Fetch the media bytes (cap size — WhatsApp media is already capped by
+        # Meta, but guard anyway; product images max 5MB, files max 25MB).
+        max_bytes = 5 * 1024 * 1024 if tool_name == "upload_product_image" else 25 * 1024 * 1024
+        try:
+            content, content_type = await self._media_fetcher(media["media_id"])
+        except Exception as exc:
+            logger.warning("media fetch failed for %s: %r", media["media_id"], exc)
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": "I couldn't download that attachment — please try sending it again.",
+                "error_kind": "backend_unreachable",
+            }
+        if not content or len(content) > max_bytes:
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": f"That file is too large (max {max_bytes // (1024 * 1024)}MB).",
+                "error_kind": "validation_error",
+            }
+
+        # Build the multipart upload and POST to the backend with the user token.
+        import httpx
+
+        filename = media.get("filename") or (
+            "product-image" + {
+                "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
+                "image/gif": ".gif",
+            }.get(content_type or media.get("mime_type", ""), ".bin")
+        )
+        if tool_name == "upload_product_file" and not media.get("filename"):
+            filename = "product-file.bin"
+        files = {"image" if tool_name == "upload_product_image" else "file": (filename, content, content_type or "application/octet-stream")}
+        data_fields: dict[str, str] = {}
+        if tool_name == "upload_product_file":
+            data_fields["product_id"] = str(args.get("product_id", ""))
+            data_fields["fulfillment"] = str(args.get("fulfillment", "digital"))
+
+        path_params, _, _ = _build_call_args(meta, args, {"token", "user_confirmed_token", "confirmed_token"})
+        actual_path = meta.path
+        for k, v in (path_params or {}).items():
+            actual_path = actual_path.replace(f"{{{k}}}", str(v))
+
+        base = getattr(self._client, "_base", "")
+        prefix = getattr(self._client, "_api_prefix", "/api/v1")
+        token = normalize_token(session.token)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        idempotency_key = f"{session.session_id}:{session.current_turn_id}:{tool_name}"
+        headers["Idempotency-Key"] = idempotency_key
+        try:
+            async with httpx.AsyncClient(timeout=60) as http:
+                resp = await http.post(
+                    f"{base}{prefix}{actual_path}",
+                    files=files, data=data_fields or None, headers=headers,
+                )
+            if resp.status_code >= 300:
+                from mcp_server.backend_client import ToolError
+                raise ToolError(
+                    f"Upload failed ({resp.status_code})", error_kind="upload_failed",
+                    status_code=resp.status_code, message=resp.text[:200],
+                )
+            body = resp.json() if resp.content else {}
+        except Exception as exc:
+            logger.warning("upload tool %s failed: %r", tool_name, exc)
+            return {
+                "status": "error", "tool_name": tool_name,
+                "message": "The upload didn't go through — please try again.",
+                "error_kind": "upload_failed",
+            }
+        # Consume the media so a later tool doesn't re-upload the same file.
+        session.inbound_media = None
+        return body
+
     async def _resolve_merchant_id_for_user(self, session: Session) -> str | None:
         """Resolve the merchant id for the signed-in user via the backend
         (GET /merchants/by-owner/{user_id}); the Merchant row whose
@@ -957,6 +1083,8 @@ class Agent:
                     data = await self._exec_external_search(args, session)
                 else:
                     data = await self._exec_vector_tool(tool_name, args, session)
+            elif meta.method == "UPLOAD":
+                data = await self._exec_upload_tool(tool_name, args, session)
             else:
                 # Apply default values from TOOL_PARAMETERS so omitted optional
                 # params (e.g. process_payment.provider) reach the backend.

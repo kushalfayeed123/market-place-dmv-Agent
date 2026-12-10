@@ -164,9 +164,36 @@ def _extract_user_message(msg: dict[str, Any]) -> str:
             return address
         # No textual label — return a marker so the session slot gets set.
         return "my current location"
-    # image / audio / etc. with a caption
+    # image / audio / document / etc. with a caption
     caption = msg.get("caption") or msg.get(mtype, {}).get("caption") if isinstance(msg.get(mtype), dict) else msg.get("caption")
     return (caption or "").strip()
+
+
+def _extract_media(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Return media info for inbound media messages (image / audio / document /
+    video), or None for plain text / interactive / location.
+
+    The returned dict carries: media_id, mime_type, kind ("image"|"audio"|
+    "document"|"video"), filename (documents), caption.  The actual bytes are
+    fetched later via ``port.fetch_media`` only when the agent/flow needs them
+    (e.g. product image upload) — we never download media for plain chat.
+    """
+    mtype = msg.get("type", "")
+    if mtype not in ("image", "audio", "document", "video"):
+        return None
+    body = msg.get(mtype) or {}
+    if not isinstance(body, dict):
+        return None
+    media_id = body.get("id")
+    if not media_id:
+        return None
+    return {
+        "media_id": str(media_id),
+        "mime_type": body.get("mime_type", ""),
+        "kind": mtype,
+        "filename": body.get("filename"),
+        "caption": (body.get("caption") or "").strip(),
+    }
 
 
 def _normalize_wa_id(wa_id: str | None) -> str | None:
@@ -464,6 +491,19 @@ class WhatsAppAdapter:
         # authentication (passwordless account creation) only happens
         # when they try to place an order.
         user_message = _extract_user_message(msg)
+        # Media messages (image/audio/document): stash the media descriptor on
+        # the session so the agent's product-creation flow can fetch + upload
+        # it.  The user-facing text is the caption (or a kind marker).
+        media = _extract_media(msg)
+        if media is not None:
+            session.inbound_media = media
+            if not user_message:
+                user_message = {
+                    "image": "I sent a photo",
+                    "audio": "I sent a voice note",
+                    "document": f"I sent a file ({media.get('filename') or 'document'})",
+                    "video": "I sent a video",
+                }.get(media["kind"], "I sent an attachment")
         low_msg = (user_message or "").strip().lower()
 
         # â”€â”€ 4a. Forget-me / opt-out commands: handled BEFORE anything else so

@@ -39,6 +39,10 @@ class Session:
         # something the user said/shared or a saved value they agreed to keep.
         # Never inferred from phone, IP, profile, or delivery address.
         self.search_location: str | None = None
+        # Latest inbound WhatsApp media (image/audio/document) descriptor —
+        # set by the adapter so the agent's product-creation flow can fetch and
+        # upload it.  Never sent to the model as raw bytes; only the descriptor.
+        self.inbound_media: dict | None = None
         # Last text we sent to the user (used to avoid repeating identical replies).
         self._last_sent_text: str | None = None
 
@@ -85,6 +89,7 @@ class Session:
             "history": self.history,
             "pending_confirmation": self.pending_confirmation,
             "search_location": self.search_location,
+            "inbound_media": self.inbound_media,
             "last_sent_text": self._last_sent_text,
         }
 
@@ -102,6 +107,7 @@ class Session:
         s.history = list(data.get("history", []))[-HISTORY_LIMIT:]
         s.pending_confirmation = data.get("pending_confirmation")
         s.search_location = data.get("search_location")
+        s.inbound_media = data.get("inbound_media")
         s._last_sent_text = data.get("last_sent_text")
         return s
 
