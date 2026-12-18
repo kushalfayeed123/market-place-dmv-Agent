@@ -398,9 +398,6 @@ async def lifespan(app: FastAPI):
             app.state.backend_client = client
             return client
 
-        app.state.whatsapp_adapter._agent_factory = _get_agent
-        app.state.whatsapp_adapter._backend_factory = _get_backend
-
         def _get_gate():
             gate = app.state.get_gate()
             app.state.gate = gate
@@ -415,6 +412,11 @@ async def lifespan(app: FastAPI):
             if agent is not None and getattr(agent, "_media_fetcher", None) is None:
                 agent._media_fetcher = wa_port.fetch_media
             return agent
+
+        # Wire the media fetcher into the agent factory so the agent gets
+        # the fetcher when it's first created (or on subsequent calls).
+        app.state.whatsapp_adapter._agent_factory = _wire_media_fetcher
+        app.state.whatsapp_adapter._backend_factory = _get_backend
 
         _get_agent = _wire_media_fetcher  # noqa: F811 — wrap the factory
         logger.info("WhatsApp adapter initialised (provider=%s, echo=%s)", config["wa_provider"], config["whatsapp_echo_mode"])
