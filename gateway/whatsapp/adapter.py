@@ -598,6 +598,15 @@ class WhatsAppAdapter:
                 await self.sessions.save_session(session)
                 return Response(status_code=200)
 
+        # 6-draft. Product-draft approval flow (merchant vision-assisted creation):
+        # if a draft is awaiting approval, "approve" / "edit <field> <value>"
+        # are consumed here deterministically before the agent runs.
+        if getattr(session, "pending_product_draft", None):
+            handled = await self._handle_draft_reply(session, wa_id, user_message)
+            if handled:
+                await self.sessions.save_session(session)
+                return Response(status_code=200)
+
         # 6a. Auth/account intent: the agent's model classifier detects auth
         # phrases (sign in, log in, create account, open store, sell, etc.)
         # and emits SignInPrompt, which the block below (after the agent turn)
@@ -1102,6 +1111,102 @@ class WhatsAppAdapter:
         # Unknown step: clear and let the agent take over
         session.pending_confirmation = None
         return False
+
+    async def _handle_draft_reply(self, session, wa_id: str, user_message: str) -> bool:
+        """Deterministic handling of a pending product draft on WhatsApp.
+
+        "approve" -> create the product via the agent (one replayed turn with
+        the approved draft as the user message).  "edit <field> <value>" ->
+        update the draft suggestion in place and re-ask.  "cancel" -> drop it.
+        Returns True if the message was consumed (caller must not run the agent).
+        """
+        draft = session.pending_product_draft or {}
+        if draft.get("status") != "awaiting_approval":
+            return False
+        text = (user_message or "").strip()
+        low = text.lower()
+
+        if low in ("cancel", "discard", "no"):
+            session.pending_product_draft = None
+            await _safe_send_text(self.port, wa_id, "Okay, I've discarded the draft.")
+            return True
+
+        if low.startswith("edit "):
+            parts = text.split(" ", 2)
+            if len(parts) == 3:
+                field, value = parts[1].lower(), parts[2].strip()
+                allowed = {"title", "description", "category", "fulfillment_type", "price"}
+                if field not in allowed:
+                    await _safe_send_text(
+                        self.port, wa_id,
+                        f"You can edit: {', '.join(sorted(allowed))}.",
+                    )
+                    return True
+                sugg = draft.setdefault("suggestion", {})
+                if field == "category":
+                    sugg["category_name"] = value
+                elif field == "price":
+                    # Accept "5000" or "₦5,000" — store minor units.
+                    digits = re.sub(r"[^0-9]", "", value)
+                    try:
+                        # Assume the user typed major units (naira) -> minor = *100
+                        sugg["suggested_price_minor"] = int(digits) * 100 if digits else 0
+                    except ValueError:
+                        sugg["suggested_price_minor"] = 0
+                elif field == "fulfillment_type":
+                    v = value.lower()
+                    sugg["fulfillment_type"] = v if v in ("physical", "digital", "service") else "physical"
+                else:
+                    sugg[field] = value
+                await _safe_send_text(
+                    self.port, wa_id,
+                    f"Updated {field}. Reply 'approve' to create the product, or 'edit ...' again.",
+                )
+                return True
+            await _safe_send_text(self.port, wa_id, "Say 'edit <field> <value>', e.g. edit price 5000.")
+            return True
+
+        if low in ("approve", "yes", "create", "ok", "confirm"):
+            # Replay through the agent with a structured instruction so the model
+            # calls create_product with the approved draft fields.
+            sugg = draft.get("suggestion", {})
+            instruction = (
+                "Create this product from my approved draft: "
+                f"title={sugg.get('title','')}; "
+                f"description={sugg.get('description','')}; "
+                f"category_name={sugg.get('category_name','')}; "
+                f"fulfillment_type={sugg.get('fulfillment_type','physical')}; "
+                f"price_minor={sugg.get('suggested_price_minor',0)}; "
+                f"currency={sugg.get('currency','NGN')}. "
+                "Then attach the photo I sent earlier as the product image."
+            )
+            session.pending_product_draft = None
+            agent = self._resolve_agent()
+            if agent is not None:
+                events: list[dict[str, Any]] = []
+                async for ev in agent.run_turn(session=session, user_message=instruction, confirmed_token=None):
+                    events.append(ev)
+                renderer = WhatsAppRenderer(self.port, self.config)
+                text_parts: list[str] = []
+                for ev in events:
+                    et = ev.get("type")
+                    if et == "text":
+                        c = (ev.get("content", "") or "").strip()
+                        if c:
+                            text_parts.append(c)
+                    elif et == "ui_directive":
+                        d = ev.get("directive", {})
+                        try:
+                            await renderer.render_and_send(component=d.get("component", ""), props=d.get("props", {}) or {}, to=wa_id)
+                        except Exception:
+                            pass
+                if text_parts:
+                    await _safe_send_text(self.port, wa_id, truncate_text(" ".join(text_parts)))
+            else:
+                await _safe_send_text(self.port, wa_id, "The assistant isn't available right now.")
+            return True
+
+        return False  # let the agent handle anything else
 
     async def _send_email_code(self, wa_id: str, email: str) -> bool:
         """Ask the backend to generate + store an OTP and dispatch the email."""

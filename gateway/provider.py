@@ -60,6 +60,23 @@ class ModelBackend(ABC):
         """
         ...
 
+    async def vision_describe(
+        self,
+        image_b64: str,
+        mime_type: str,
+        system_prompt: str,
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        """Describe an image with a vision-capable model and return structured JSON.
+
+        Default implementation: not supported.  Backends that support vision
+        override this.  Returns {"error": "vision_unavailable", ...} when the
+        backend/model cannot process images so callers can fail gracefully.
+        """
+        return {"error": "vision_unavailable", "reasoning": f"{self.model_name} does not support vision"}
+
 
 def get_backend(provider: str, model: str, api_key: str, **kwargs: Any) -> ModelBackend:
     """Factory: create a ModelBackend for the given provider."""

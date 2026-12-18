@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -24,6 +26,35 @@ from schemas.components import ComponentName, UIDirective
 from schemas.external_referrals import ExternalStoreResults
 
 logger = logging.getLogger("gateway.agent")
+
+
+def _downscale_image(raw: bytes, max_edge: int = 1568, max_bytes: int = 8 * 1024 * 1024) -> bytes | None:
+    """Best-effort downscale of an image to fit ``max_edge`` on its longest side
+    and ``max_bytes``.  Uses Pillow when available; otherwise returns the raw
+    bytes if they are already under ``max_bytes``, else None."""
+    try:
+        from PIL import Image  # type: ignore
+        import io
+
+        img = Image.open(io.BytesIO(raw))
+        img = img.convert("RGB") if img.mode not in ("RGB", "L") else img
+        w, h = img.size
+        scale = min(1.0, max_edge / max(w, h))
+        if scale < 1.0:
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85, optimize=True)
+        out = buf.getvalue()
+        if len(out) <= max_bytes:
+            return out
+        # Still too big — reduce quality once more.
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=70, optimize=True)
+        out = buf.getvalue()
+        return out if len(out) <= max_bytes else None
+    except Exception:
+        # Pillow missing or decode failed — fall back to raw if small enough.
+        return raw if len(raw) <= max_bytes else None
 
 # --------------------------------------------------------------------------------------
 # Anonymous-user gating
@@ -303,6 +334,27 @@ class Agent:
         tool_defs = [_tool_to_openai_format(t) for t in tools_for_role(session.role)]
         history = [m for m in (getattr(session, "history", None) or []) if m.get("content")]
         messages: list[dict[str, Any]] = [*history[-8:], {"role": "user", "content": user_message}]
+
+        # Vision attachment: if the user attached a photo this turn, tell the
+        # model explicitly so it calls the right vision tool instead of asking
+        # "what is this?".  Merchants -> suggest_product_from_image; everyone
+        # else -> search_by_image.
+        inbound = getattr(session, "inbound_media", None)
+        if isinstance(inbound, dict) and inbound.get("kind") == "image":
+            role = session.role or "anonymous"
+            if role in ("merchant_owner", "merchant_staff", "platform_admin"):
+                hint = (
+                    "[The user attached a photo of a product in this message. "
+                    "Call suggest_product_from_image() now to analyze it and propose "
+                    "a listing draft — do not ask what it is.]"
+                )
+            else:
+                hint = (
+                    "[The user attached a photo in this message. Call "
+                    "search_by_image() now to find matching products — do not ask "
+                    "what it is.]"
+                )
+            messages.append({"role": "system", "content": hint})
 
         model_parts: list[str] = []
         tool_parts: list[str] = []
@@ -1001,6 +1053,178 @@ class Agent:
         session.inbound_media = None
         return body
 
+    # ------------------------------------------------------------------ vision flows
+    async def _image_bytes_b64(self, session: Session) -> tuple[str, str] | None:
+        """Return (base64_image, mime_type) for the session's inbound media.
+
+        Web: the /sse handler stashed a ``_web_b64`` on the descriptor.
+        WhatsApp: fetch the media via the injected media_fetcher and base64 it.
+        Returns None when no image is attached or it can't be fetched.
+        """
+        media = getattr(session, "inbound_media", None)
+        if not media or media.get("kind") != "image":
+            return None
+        if media.get("_web_b64"):
+            b64 = media["_web_b64"]
+            # Guard against double-encoding: if it already looks like a data-URL
+            # payload or was passed through b64encode twice, strip prefixes.
+            if b64.startswith("data:"):
+                b64 = b64.split(";base64,", 1)[-1]
+            return b64, media.get("mime_type", "image/jpeg")
+        fetcher = getattr(self, "_media_fetcher", None)
+        if fetcher is None or not media.get("media_id"):
+            return None
+        try:
+            raw, ctype = await fetcher(media["media_id"])
+        except Exception as exc:
+            logger.warning("vision media fetch failed: %r", exc)
+            return None
+        if not raw:
+            return None
+        # Downscale very large images before sending to the model: most vision
+        # APIs reject or truncate >~8MP / >20MB payloads.  We cap raw bytes at
+        # 8MB (base64 inflates ~33%) and, when Pillow is available, downscale
+        # to max 1568px on the long edge (a good quality/size tradeoff).
+        if len(raw) > 8 * 1024 * 1024:
+            raw = _downscale_image(raw, max_edge=1568, max_bytes=8 * 1024 * 1024)
+            if raw is None:
+                return None
+            ctype = "image/jpeg"
+        return base64.b64encode(raw).decode("ascii"), ctype or media.get("mime_type", "image/jpeg")
+
+    async def _exec_suggest_product_from_image(self, session: Session) -> dict[str, Any]:
+        """Merchant flow: vision model analyzes the attached photo and returns a
+        structured product draft (title, description, category_name,
+        fulfillment_type, suggested price, confidence).  Stored on
+        ``session.pending_product_draft`` — nothing is created until the
+        merchant approves/edits (handled by the draft-approval step)."""
+        tool_name = "suggest_product_from_image"
+        if session.role not in ("merchant_owner", "merchant_staff", "platform_admin"):
+            return {"status": "error", "tool_name": tool_name,
+                    "message": "Only merchants can create products.", "error_kind": "permission_denied"}
+        img = await self._image_bytes_b64(session)
+        if img is None:
+            return {"status": "error", "tool_name": tool_name,
+                    "message": "Please attach a photo of the product first.", "error_kind": "validation_error"}
+        image_b64, mime = img
+        prompt = (
+            "You are a product analyst for a Nigerian marketplace. Look at the product "
+            "photo and suggest a listing. Respond with JSON ONLY (no markdown fences) "
+            "with exactly these keys: \"title\" (<=60 chars), \"description\" (<=2 short "
+            "sentences), \"category_name\" (a real marketplace category name like "
+            "'Electronics', 'Fashion', 'Home & Kitchen', 'Groceries' — do NOT invent an "
+            "id), \"fulfillment_type\" ('physical'|'digital'|'service'), "
+            "\"suggested_price_minor\" (integer minor units, e.g. 500000 for ₦5,000), "
+            "\"currency\" ('NGN'), \"confidence\" (0.0-1.0, how sure you are), and "
+            "\"reasoning\" (one sentence on what you saw)."
+        )
+        try:
+            result = await self._model.vision_describe(image_b64, mime, prompt)
+        except Exception as exc:
+            logger.warning("vision_describe failed: %r", exc)
+            return {"status": "error", "tool_name": tool_name,
+                    "message": "I couldn't analyze that image — please try again.",
+                    "error_kind": "backend_unreachable"}
+        if not isinstance(result, dict) or result.get("error"):
+            return {"status": "error", "tool_name": tool_name,
+                    "message": "I couldn't analyze that image — please try a clearer photo.",
+                    "error_kind": "backend_unreachable"}
+        # Normalize + clamp fields; never trust the model blindly.
+        try:
+            conf = float(result.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            conf = 0.0
+        conf = max(0.0, min(1.0, conf))
+        try:
+            price_minor = int(result.get("suggested_price_minor", 0))
+        except (TypeError, ValueError):
+            price_minor = 0
+        suggestion = {
+            "title": str(result.get("title", ""))[:60],
+            "description": str(result.get("description", ""))[:500],
+            "category_name": str(result.get("category_name", ""))[:60],
+            "fulfillment_type": str(result.get("fulfillment_type", "physical"))[:20],
+            "suggested_price_minor": max(0, price_minor),
+            "currency": str(result.get("currency", "NGN"))[:8],
+            "confidence": conf,
+            "reasoning": str(result.get("reasoning", ""))[:300],
+        }
+        if suggestion["fulfillment_type"] not in ("physical", "digital", "service"):
+            suggestion["fulfillment_type"] = "physical"
+        media = getattr(session, "inbound_media", None) or {}
+        session.pending_product_draft = {
+            "status": "awaiting_approval",
+            "suggestion": suggestion,
+            "image_media_id": media.get("media_id"),
+            "image_caption": media.get("caption", ""),
+        }
+        # Keep inbound_media so the follow-up upload_product_image can attach the
+        # same photo after approval; the draft-approval flow clears it.
+        return {
+            "status": "ok",
+            "tool_name": tool_name,
+            "draft": session.pending_product_draft,
+            "message": "Here's my suggested listing — approve or edit it.",
+        }
+
+    async def _exec_search_by_image(self, session: Session) -> dict[str, Any]:
+        """Buyer flow: vision model turns the photo into a short text query, then
+        the normal catalog search (embed + vector + live catalog) runs with it."""
+        tool_name = "search_by_image"
+        img = await self._image_bytes_b64(session)
+        if img is None:
+            return {"status": "error", "tool_name": tool_name,
+                    "message": "Please attach a photo of the item you're looking for.",
+                    "error_kind": "validation_error"}
+        image_b64, mime = img
+        prompt = (
+            "Describe the main product in this photo as a short search query of at most "
+            "8 words (e.g. 'red nike running shoes size 42'). Respond with JSON only: "
+            "{\"query\": \"<the search query>\"}."
+        )
+        try:
+            result = await self._model.vision_describe(image_b64, mime, prompt)
+        except Exception as exc:
+            logger.warning("vision_describe for search failed: %r", exc)
+            return {"status": "error", "tool_name": tool_name,
+                    "message": "I couldn't read that image — try a clearer photo.",
+                    "error_kind": "backend_unreachable"}
+        query = ""
+        if isinstance(result, dict) and not result.get("error"):
+            # The vision call returns parsed JSON {"query": ...} (or {"text": ...}
+            # for plain-text replies).  Coerce safely.
+            for key in ("query", "text", "description", "title"):
+                v = result.get(key)
+                if isinstance(v, str) and v.strip():
+                    query = v.strip().split("\n")[0][:120]
+                    break
+            # If the model returned a bare string under an unexpected key, use it.
+            if not query:
+                for v in result.values():
+                    if isinstance(v, str) and v.strip():
+                        query = v.strip().split("\n")[0][:120]
+                        break
+        if not query:
+            reason = ""
+            if isinstance(result, dict) and result.get("error"):
+                reason = f" ({result.get('error')}: {str(result.get('reasoning'))[:80]})"
+            logger.warning("search_by_image: vision returned no usable query%s — raw=%s", reason, str(result)[:200])
+            return {"status": "error", "tool_name": tool_name,
+                    "message": (
+                        "I couldn't tell what's in that photo"
+                        + reason
+                        + " — please describe it in words (e.g. 'red leather wallet') and I'll search right away."
+                    ),
+                    "error_kind": "validation_error"}
+        # Run the normal product search with the derived query (goes through the
+        # existing KB + live catalog pipeline).
+        search_result = await self._search_products({"q": query, "limit": 20}, session)
+        search_result["derived_query"] = query
+        search_result["tool_name"] = tool_name
+        # Consume the attachment so a later text-only turn doesn't re-trigger it.
+        session.inbound_media = None
+        return search_result
+
     async def _resolve_merchant_id_for_user(self, session: Session) -> str | None:
         """Resolve the merchant id for the signed-in user via the backend
         (GET /merchants/by-owner/{user_id}); the Merchant row whose
@@ -1081,6 +1305,10 @@ class Agent:
             elif meta.method == "VECTOR":
                 if tool_name == "search_external_stores":
                     data = await self._exec_external_search(args, session)
+                elif tool_name == "suggest_product_from_image":
+                    data = await self._exec_suggest_product_from_image(session)
+                elif tool_name == "search_by_image":
+                    data = await self._exec_search_by_image(session)
                 else:
                     data = await self._exec_vector_tool(tool_name, args, session)
             elif meta.method == "UPLOAD":
@@ -1895,10 +2123,20 @@ class Agent:
             "create_share_link": ComponentName.ShareLink,
             "resolve_share_link": ComponentName.ProductGrid,
             "search_external_stores": ComponentName.ExternalStoreResults,
+            "suggest_product_from_image": ComponentName.ProductDraftSuggestion,
+            "search_by_image": ComponentName.ProductGrid,
         }
         component = component_map.get(tool_name)
         if not component:
             return None
+        # Vision draft: render the suggestion card directly.
+        if tool_name == "suggest_product_from_image":
+            draft = result.get("draft") or {}
+            return UIDirective(
+                component=ComponentName.ProductDraftSuggestion,
+                props=draft,
+                correlation_id=session_id,
+            ).model_dump()
         raw_props = result.get("data", {})
         # Some tools (e.g. list_orders) return a list at the top level.
         # UIDirective.props must be a dict, so wrap lists sensibly.
@@ -2153,6 +2391,18 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
         if isinstance(data, list):
             return f"Found {len(data)} ledger entr{'ies' if len(data) != 1 else 'y'}."
         return "Here is the merchant ledger."
+    if tool_name == "suggest_product_from_image":
+        draft = result.get("draft", {}) if isinstance(result, dict) else {}
+        s = (draft.get("suggestion") or {}) if isinstance(draft, dict) else {}
+        conf = s.get("confidence", 0)
+        title = s.get("title", "")
+        return (
+            f"I think this is: {title}. Confidence {conf:.0%}. "
+            "Approve or edit the suggestion below."
+        )
+    if tool_name == "search_by_image":
+        q = result.get("derived_query", "") if isinstance(result, dict) else ""
+        return f"Searching for '{q}'..." if q else "Searching by image..."
     if tool_name == "get_fulfillment_status":
         status = data.get("status", "") if isinstance(data, dict) else ""
         return f"Fulfillment is {status}." if status else "Here's the fulfillment status."

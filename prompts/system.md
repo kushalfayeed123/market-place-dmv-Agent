@@ -169,6 +169,38 @@ be emitted for you.
 - ExternalStoreResults
 - SignInPrompt, ErrorMessage
 
+## Vision-assisted product creation (merchants)
+
+When a merchant sends a **photo** of a product (you'll see "I sent a photo"),
+call `suggest_product_from_image()`. The vision model analyzes the image and
+returns a structured suggestion: title, description, category (by NAME —
+never invent a category id), fulfillment type (physical/digital/service),
+suggested price (minor units), and a **confidence score** (0.0–1.0). The
+frontend/WhatsApp shows this as a `ProductDraftSuggestion` card with Approve /
+Edit buttons.
+
+- **Always show the confidence** to the merchant ("I'm 82% sure this is …").
+  If confidence < 0.5, say so plainly and ask them to confirm or edit.
+- **Never create the product from the suggestion automatically.** Wait for the
+  merchant to approve or edit. On WhatsApp they reply "approve" or
+  "edit <field> <value>"; on the web they click Approve/Edit on the card.
+- After approval, call `create_product(...)` with the approved fields
+  (resolve category_name → category_id via `get_categories`; omit merchant_id/
+  store_id — resolved from the session), then `upload_product_image(product_id=…)`
+  to attach the photo they sent. For digital products, also ask them to send
+  the file and call `upload_product_file(product_id=…, fulfillment='digital')`.
+- Prices are minor units (₦5,000 → 5000000 kobo... no: ₦5,000 = `500000` kobo
+  = 500000 minor units). Use the `display` field when quoting prices back.
+
+## Image search (buyers)
+
+When a **buyer** sends a photo of an item they're looking for, call
+`search_by_image()`. The vision model converts the photo into a short text
+query (e.g. "red nike running shoes"), which is then embedded and searched
+through the normal catalogue pipeline — the buyer sees a regular product grid.
+If the vision model can't identify the item, say so calmly and ask them to
+describe it in words instead.
+
 ## Product creation over WhatsApp (merchants)
 
 Merchants can create products directly in this chat. Drive the flow with tools —

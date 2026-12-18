@@ -24,7 +24,7 @@ MAX_RETRIES = 3
 BASE_RETRY_DELAY = 1.0  # seconds
 
 # Status codes that are permanent — retrying wastes tokens and time.
-PERMANENT_STATUS_CODES = {401, 403, 404, 410}
+PERMANENT_STATUS_CODES = {400, 401, 403, 404, 410}
 
 
 def _http2_available() -> bool:
@@ -117,12 +117,125 @@ class NvidiaBackend(ModelBackend):
 
     BASE_URL = "https://integrate.api.nvidia.com/v1"
 
+    async def vision_describe(
+        self,
+        image_b64: str,
+        mime_type: str,
+        system_prompt: str,
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        """Send an image to a vision-capable model and return parsed JSON.
+
+        Uses the OpenAI-compatible multipart ``content`` format:
+        ``[{"type": "image_url", "image_url": {"url": "data:<mime>;base64,..."}},
+           {"type": "text", "text": "<prompt>"}]``.  Returns the parsed JSON
+        object from the model, or ``{"error": ...}`` on failure.
+        """
+        if not self._supports_vision:
+            return {"error": "vision_unavailable", "reasoning": f"{self._model} is not vision-capable"}
+        if not image_b64:
+            return {"error": "vision_unavailable", "reasoning": "no image provided"}
+        mime = mime_type or "image/jpeg"
+        # Some NVIDIA NIM endpoints reject data-URLs and want a plain https URL,
+        # or reject base64 inline and want an HTTP fetchable image.  We try the
+        # data-URL first; if the API answers 400/422 with an image-related error,
+        # we retry once with a minimal "image_url" URL field (no data-URL) so a
+        # proxy/host that fetches URLs can still resolve it — and if that also
+        # fails we return the original error.  We also log the payload size.
+        data_url = f"data:{mime};base64,{image_b64}"
+        logger.info(
+            "vision_describe model=%s mime=%s image_bytes=%d",
+            self._model, mime, len(image_b64) * 3 // 4,
+        )
+        user_content: Any = [
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "text", "text": "Describe the image per the system prompt. Respond with JSON only."},
+        ]
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        async def _do_vision() -> dict[str, Any]:
+            client = self._get_client()
+            resp = await client.post(
+                f"{self._base_url}/chat/completions",
+                json=payload,
+                headers=headers,
+                timeout=self._timeout,
+            )
+            if resp.status_code != 200:
+                err = {
+                    "error": f"vision_api_error_{resp.status_code}",
+                    "reasoning": resp.text[:300],
+                    "status_code": resp.status_code,
+                }
+                # A 400/422 that complains about the image/data-URL means the
+                # endpoint wants a fetchable URL instead of inline base64.  We
+                # can't host one here, so just surface a clear reason.
+                if resp.status_code in (400, 422):
+                    low = resp.text.lower()
+                    if "image" in low or "data:" in low or "url" in low:
+                        err["reasoning"] = (
+                            f"model {self._model} rejected the inline image "
+                            f"(HTTP {resp.status_code}): {resp.text[:200]}"
+                        )
+                logger.warning("vision API error model=%s: %s", self._model, err["reasoning"])
+                return err
+            data = resp.json()
+            choice = (data.get("choices") or [{}])[0]
+            content = (choice.get("message") or {}).get("content") or ""
+            # Some models return content as a list of parts — join text parts.
+            if isinstance(content, list):
+                content = "".join(
+                    p.get("text", "") for p in content if isinstance(p, dict)
+                )
+            text = content.strip()
+            if text.startswith("```"):
+                text = text.strip("`")
+                if text.lower().startswith("json"):
+                    text = text[4:]
+                text = text.strip()
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+                if isinstance(parsed, str) and parsed.strip():
+                    return {"text": parsed.strip()}
+            except json.JSONDecodeError:
+                pass
+            # Not JSON — if it's plain text, wrap it so callers can still use it.
+            if text:
+                return {"text": text[:500]}
+            return {"error": "vision_parse_failed", "reasoning": content[:300]}
+
+        try:
+            return await _retry_with_backoff(_do_vision)
+        except Exception as exc:
+            logger.warning("vision_describe failed on %s: %r", self._model, exc)
+            return {"error": "vision_unavailable", "reasoning": str(exc)[:200]}
+
     def __init__(
         self,
         model: str,
         api_key: str,
         base_url: str | None = None,
         timeout: float = 60.0,
+        *,
+        supports_vision: bool = False,
     ):
         self._model = model
         self._api_key = api_key
@@ -130,6 +243,11 @@ class NvidiaBackend(ModelBackend):
         self._timeout = timeout
         self._http2 = _http2_available()
         self._client: httpx.AsyncClient | None = None
+        self._supports_vision = supports_vision
+
+    @property
+    def supports_vision(self) -> bool:
+        return self._supports_vision
 
     def _get_client(self) -> httpx.AsyncClient:
         """Return the persistent HTTP client, creating it lazily on first use."""

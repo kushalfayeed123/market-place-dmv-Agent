@@ -40,6 +40,8 @@ class ComponentName(str, Enum):
     ShareLink = "ShareLink"
     # External store search (M3b)
     ExternalStoreResults = "ExternalStoreResults"
+    # Merchant product-draft suggestion (vision-assisted creation)
+    ProductDraftSuggestion = "ProductDraftSuggestion"
     # Auth / system
     SignInPrompt = "SignInPrompt"
     ErrorMessage = "ErrorMessage"

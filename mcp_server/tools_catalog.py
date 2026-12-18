@@ -348,6 +348,36 @@ UPLOAD_PRODUCT_FILE = ToolMeta(
     ),
 )
 
+# ── Vision-assisted flows ───────────────────────────────────────────────────
+SUGGEST_PRODUCT_FROM_IMAGE = ToolMeta(
+    name="suggest_product_from_image",
+    method="VECTOR",  # handled in-agent: vision model + category mapping
+    path="",
+    risk_tier=RiskTier.READ_ONLY,
+    requires_confirmation=False,
+    visible_to=frozenset({"merchant_owner", "merchant_staff", "platform_admin"}),
+    description=(
+        "Analyze the image the user just attached and produce a product draft "
+        "suggestion (title, description, category, fulfillment type, suggested "
+        "price, confidence). The merchant must approve or edit before anything "
+        "is created. Uses the vision model; never guesses a category id."
+    ),
+)
+
+SEARCH_BY_IMAGE = ToolMeta(
+    name="search_by_image",
+    method="VECTOR",  # handled in-agent: vision -> text query -> existing search
+    path="",
+    risk_tier=RiskTier.READ_ONLY,
+    requires_confirmation=False,
+    visible_to=ROLES | frozenset({"anonymous"}),
+    description=(
+        "Search the catalogue by the image the user just attached: the vision "
+        "model turns the photo into a text query, which is then embedded and "
+        "searched like a normal query."
+    ),
+)
+
 UPDATE_INVENTORY = ToolMeta(
     name="update_inventory",
     method="PUT",
@@ -563,6 +593,8 @@ ALL_TOOLS: tuple[ToolMeta, ...] = (
     CREATE_PRODUCT,
     UPLOAD_PRODUCT_IMAGE,
     UPLOAD_PRODUCT_FILE,
+    SUGGEST_PRODUCT_FROM_IMAGE,
+    SEARCH_BY_IMAGE,
     UPDATE_INVENTORY,
     REVIEW_KYC,
     REQUEST_PAYOUT,
@@ -829,6 +861,8 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         },
         "required": ["product_id"],
     },
+    "suggest_product_from_image": {"type": "object", "properties": {}, "required": []},
+    "search_by_image": {"type": "object", "properties": {}, "required": []},
     "update_inventory": {
         "type": "object",
         "properties": {

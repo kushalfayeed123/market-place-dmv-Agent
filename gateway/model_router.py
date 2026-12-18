@@ -113,6 +113,7 @@ class ModelSpec:
     name: str
     context: int = 262_000
     supports_tools: bool = True
+    supports_vision: bool = False
     rpm: int = 40
 
 
@@ -120,6 +121,20 @@ class ModelSpec:
 NIM_MODELS: list[ModelSpec] = [
     ModelSpec(name=name) for name in _parse_chat_models(os.getenv("NVIDIA_CHAT_MODELS"))
 ]
+
+# Dedicated vision model (env-configurable).  When set it is appended to the pool
+# flagged supports_vision=True so FailoverBackend.vision_describe routes to it.
+_DEFAULT_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+
+def _vision_model_spec() -> ModelSpec | None:
+    name = os.getenv("NVIDIA_VISION_MODEL", "").split("#")[0].strip() or _DEFAULT_VISION_MODEL
+    return ModelSpec(name=name, supports_vision=True, supports_tools=False)
+
+
+_vision_spec = _vision_model_spec()
+if _vision_spec is not None:
+    NIM_MODELS.append(_vision_spec)
 
 # Status codes that mean the model is permanently unavailable.
 PERMANENT_STATUS_CODES: set[int] = {401, 403, 404, 410}
@@ -156,8 +171,55 @@ class FailoverBackend(ModelBackend):
                 api_key=self._api_key,
                 base_url=self._base_url,
                 timeout=self._timeout,
+                supports_vision=spec.supports_vision,
             )
             self._models.append(_ModelEntry(spec=spec, backend=backend))
+
+    async def vision_describe(
+        self,
+        image_b64: str,
+        mime_type: str,
+        system_prompt: str,
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        """Route a vision call to the first available vision-capable model.
+
+        Falls back to any pool model flagged ``supports_vision``; if none, returns
+        ``{"error": "vision_unavailable"}`` so callers can degrade gracefully.
+        """
+        # Prefer models flagged vision-capable (the dedicated NVIDIA_VISION_MODEL);
+        # if those are all dead/absent, fall back to trying the regular chat pool —
+        # several of them are multimodal and accept image content parts.
+        preferred = [e for e in self._models if e.spec.supports_vision]
+        rest = [e for e in self._models if not e.spec.supports_vision]
+        candidates = preferred + rest
+        if not candidates:
+            return {"error": "vision_unavailable", "reasoning": "no models in pool"}
+        last: dict[str, Any] = {"error": "vision_unavailable", "reasoning": "no model attempted"}
+        for entry in candidates:
+            if not entry.spec.supports_vision and not entry.is_available:
+                continue  # don't hammer dead chat models for vision
+            # Temporarily allow vision on this backend for the attempt.
+            entry.backend._supports_vision = True
+            result = await entry.backend.vision_describe(
+                image_b64, mime_type, system_prompt,
+                temperature=temperature, max_tokens=max_tokens,
+            )
+            entry.backend._supports_vision = entry.spec.supports_vision
+            if not result.get("error"):
+                logger.info("vision call answered by model %s", entry.spec.name)
+                return result
+            last = result
+            status = result.get("status_code")
+            if status in PERMANENT_STATUS_CODES:
+                entry.mark_permanent_failure()
+                logger.warning(
+                    "vision model %s permanently failed (HTTP %s): %s",
+                    entry.spec.name, status, str(result.get("reasoning"))[:200],
+                )
+        return last
 
     async def close(self) -> None:
         """Close all backend HTTP clients. Call on app shutdown."""

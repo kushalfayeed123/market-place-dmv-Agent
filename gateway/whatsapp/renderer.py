@@ -189,6 +189,41 @@ def _render_confirmation_dialog(title: str, message: str) -> SentMessage:
     return SentMessage(to="", kind="buttons", body=f"{title}: {message}", buttons=buttons)
 
 
+def _render_product_draft_suggestion(props: dict) -> SentMessage:
+    """Render ProductDraftSuggestion on WhatsApp: a summary of the model's
+    guess + Approve / Edit buttons.  The merchant then replies 'approve' or
+    'edit <field> <value>' to refine before the product is created."""
+    draft = props.get("draft") or props
+    s = draft.get("suggestion") or {}
+    conf = s.get("confidence", 0)
+    try:
+        conf_pct = f"{float(conf) * 100:.0f}%"
+    except (TypeError, ValueError):
+        conf_pct = "?"
+    price = s.get("suggested_price_minor", 0)
+    currency = s.get("currency", "NGN")
+    try:
+        price_display = format_price(int(price), currency)
+    except (TypeError, ValueError):
+        price_display = f"{currency} {price}"
+    lines = [
+        "📦 *Suggested product* (confidence " + conf_pct + ")",
+        f"Title: {s.get('title', '')}",
+        f"Category: {s.get('category_name', '')}",
+        f"Type: {s.get('fulfillment_type', '')}",
+        f"Price: {price_display}",
+        f"Description: {s.get('description', '')}",
+    ]
+    if s.get("reasoning"):
+        lines.append(f"Why: {s['reasoning']}")
+    lines.append("Reply 'approve' to create, or 'edit <field> <value>' to change.")
+    buttons = [
+        Button(id="approve_draft", title="Approve"),
+        Button(id="edit_draft", title="Edit"),
+    ]
+    return SentMessage(to="", kind="buttons", body="\n".join(lines), buttons=buttons)
+
+
 def _render_external_store_results(results: list[dict]) -> SentMessage:
     """Render ExternalStoreResults: up to 3 results + outside-Markto disclosure.
 
@@ -261,6 +296,8 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
         return _render_payment_selection(provider or [])
     if component == "ConfirmationDialog":
         return _render_confirmation_dialog(title or "Confirm", message or "")
+    if component == "ProductDraftSuggestion":
+        return _render_product_draft_suggestion(props)
     if component == "PaymentCapturePanel":
         url = url or ""
         return SentMessage(to="", kind="text", body=f"Pay now: {url}" if url else "Payment pending.")

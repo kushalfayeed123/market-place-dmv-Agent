@@ -52,6 +52,14 @@ class SseRequest(BaseModel):
         None,
         description="City/area the user explicitly allowed via browser geolocation or typed.",
     )
+    # Optional image attached to this message, as a base64 data-URL
+    # ("data:image/png;base64,....").  Used for image search (buyer) and
+    # product-draft suggestion (merchant).  Never logged; only the decoded
+    # descriptor reaches the agent.
+    image: str | None = Field(
+        None,
+        description="Optional base64 data-URL of an image attached to this message.",
+    )
 
 
 # ----------------------------------------------------------------------------- config
@@ -274,6 +282,47 @@ async def _probe_models(app: FastAPI) -> None:
         logger.warning("model probe error: %s", exc)
 
 
+async def _probe_vision(app: FastAPI) -> None:
+    """Probe the vision model at startup with a tiny 1x1 PNG so a bad
+    NVIDIA_VISION_MODEL / non-multimodal model is caught in the logs at boot,
+    not on the first user photo.  Stores result on app.state.vision_health.
+
+    Uses the module-level backend directly (created lazily via the same getter
+    the app uses) so this works regardless of where ``get_model_backend`` is
+    defined in the file scope.
+    """
+    result: dict[str, Any] = {"status": "pending", "model": None, "error": None}
+    app.state.vision_health = result
+    try:
+        getter = getattr(app.state, "get_model_backend", None)
+        backend = getter() if callable(getter) else app.state.model_backend
+        if backend is None:
+            result.update(status="not_started", error="model backend not initialised yet")
+            return
+        if not hasattr(backend, "vision_describe"):
+            result.update(status="unsupported", error="backend has no vision_describe")
+            return
+        # 1x1 transparent PNG
+        png_b64 = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABXvMqOgAAAABJRU5ErkJggg=="
+        )
+        model_name = os.getenv("NVIDIA_VISION_MODEL", "").split("#")[0].strip() or "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        result["model"] = model_name
+        out = await backend.vision_describe(
+            png_b64, "image/png",
+            "Reply with JSON only: {\"ok\": true}.",
+        )
+        if out.get("error"):
+            result.update(status="error", error=f"{out.get('error')}: {str(out.get('reasoning'))[:200]}")
+            logger.warning("VISION PROBE FAILED model=%s: %s", model_name, result["error"])
+        else:
+            result.update(status="ok")
+            logger.info("vision probe ok: model=%s answered", model_name)
+    except Exception as exc:
+        result.update(status="error", error=f"{type(exc).__name__}: {exc}")
+        logger.warning("vision probe error: %s", exc)
+
+
 async def _probe_chroma(app: FastAPI) -> None:
     """At startup, verify the Chroma server is reachable when KB_VECTOR_STORE=chroma."""
     kb_provider = os.getenv("KB_VECTOR_STORE", "redis").lower()
@@ -375,6 +424,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_self_test(app)),
         asyncio.create_task(_probe_models(app)),
         asyncio.create_task(_probe_chroma(app)),
+        asyncio.create_task(_probe_vision(app)),
     ]
     if config["kb_sync_enabled"]:
         app.state.kb_sync_task = asyncio.create_task(_kb_sync_loop(app))
@@ -472,6 +522,8 @@ def create_app() -> FastAPI:
 
                 app.state.model_backend = get_backend(provider, config["model_name"], api_key)
         return app.state.model_backend
+
+    app.state.get_model_backend = get_model_backend
 
     def get_knowledge_service():
         if app.state.knowledge_service is not None:
@@ -602,6 +654,36 @@ def create_app() -> FastAPI:
             # explicit user-permitted prompt or typed/shared location).
             if body.location and not session.search_location:
                 session.search_location = body.location.strip()[:100]
+            # Web image attachment: decode the data-URL into an inbound-media
+            # descriptor (same shape as the WhatsApp adapter produces) so the
+            # agent's vision tools can use it.  Bytes are kept in-memory only.
+            if body.image:
+                import base64 as _b64
+
+                data_url = body.image.strip()
+                if data_url.startswith("data:") and ";base64," in data_url:
+                    header, _, b64part = data_url.partition(";base64,")
+                    mime = header[5:] or "image/jpeg"
+                    try:
+                        raw = _b64.b64decode(b64part)
+                    except Exception:
+                        raw = b""
+                    if raw:
+                        # Cap web images at 10MB before they reach a model.
+                        if len(raw) > 10 * 1024 * 1024:
+                            return StreamingResponse(
+                                failed("That image is too large (max 10MB)."),
+                                media_type="text/event-stream",
+                            )
+                        session.inbound_media = {
+                            "media_id": "",  # no provider id on web; bytes carried below
+                            "mime_type": mime,
+                            "kind": "image",
+                            "filename": None,
+                            "caption": "",
+                            "_web_b64": _b64.b64encode(raw).decode("ascii"),
+                            "_web_bytes_len": len(raw),
+                        }
             agent = get_agent()
         except Exception:
             logger.exception("could not start a turn")
