@@ -124,6 +124,10 @@ NIM_MODELS: list[ModelSpec] = [
 
 # Dedicated vision model (env-configurable).  When set it is appended to the pool
 # flagged supports_vision=True so FailoverBackend.vision_describe routes to it.
+# Note: The public NVIDIA API (integrate.api.nvidia.com) requires multimodal to be
+# enabled on the server side (--enable-multimodal flag). If vision fails, set
+# NVIDIA_VISION_MODEL to a model that supports vision on your endpoint, or use
+# a self-hosted NIM with --enable-multimodal.
 _DEFAULT_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
@@ -186,21 +190,19 @@ class FailoverBackend(ModelBackend):
     ) -> dict[str, Any]:
         """Route a vision call to the first available vision-capable model.
 
-        Falls back to any pool model flagged ``supports_vision``; if none, returns
-        ``{"error": "vision_unavailable"}`` so callers can degrade gracefully.
+            Only uses models explicitly flagged with ``supports_vision=True`` (the
+            dedicated NVIDIA_VISION_MODEL). Falls back gracefully if none are available.
+            Does NOT fall back to regular chat models, as the public NVIDIA API
+            requires multimodal to be enabled server-side (--enable-multimodal flag).
         """
-        # Prefer models flagged vision-capable (the dedicated NVIDIA_VISION_MODEL);
-        # if those are all dead/absent, fall back to trying the regular chat pool —
-        # several of them are multimodal and accept image content parts.
-        preferred = [e for e in self._models if e.spec.supports_vision]
-        rest = [e for e in self._models if not e.spec.supports_vision]
-        candidates = preferred + rest
+        # Only use models explicitly flagged as vision-capable.
+        candidates = [e for e in self._models if e.spec.supports_vision]
         if not candidates:
-            return {"error": "vision_unavailable", "reasoning": "no models in pool"}
+                return {"error": "vision_unavailable", "reasoning": "no vision-capable models configured"}
         last: dict[str, Any] = {"error": "vision_unavailable", "reasoning": "no model attempted"}
         for entry in candidates:
-            if not entry.spec.supports_vision and not entry.is_available:
-                continue  # don't hammer dead chat models for vision
+            if not entry.is_available:
+                continue
             # Temporarily allow vision on this backend for the attempt.
             entry.backend._supports_vision = True
             result = await entry.backend.vision_describe(
