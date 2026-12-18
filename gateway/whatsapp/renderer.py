@@ -195,6 +195,9 @@ def _render_product_draft_suggestion(props: dict) -> SentMessage:
     'edit <field> <value>' to refine before the product is created."""
     draft = props.get("draft") or props
     s = draft.get("suggestion") or {}
+    # Don't render a blank card — if there's no real suggestion, skip it.
+    if not s.get("title") and not s.get("description"):
+        return SentMessage(to="", kind="text", body="")
     conf = s.get("confidence", 0)
     try:
         conf_pct = f"{float(conf) * 100:.0f}%"

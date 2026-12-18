@@ -1126,6 +1126,8 @@ class Agent:
                     "message": "I couldn't analyze that image — please try again.",
                     "error_kind": "backend_unreachable"}
         if not isinstance(result, dict) or result.get("error"):
+            # Clear any stale draft so the renderer doesn't show a blank card.
+            session.pending_product_draft = None
             return {"status": "error", "tool_name": tool_name,
                     "message": "I couldn't analyze that image — please try a clearer photo.",
                     "error_kind": "backend_unreachable"}
@@ -2129,9 +2131,14 @@ class Agent:
         component = component_map.get(tool_name)
         if not component:
             return None
-        # Vision draft: render the suggestion card directly.
+        # Vision draft: render the suggestion card only when we have a valid draft.
         if tool_name == "suggest_product_from_image":
+            if result.get("status") != "ok":
+                return None
             draft = result.get("draft") or {}
+            s = (draft.get("suggestion") or {}) if isinstance(draft, dict) else {}
+            if not s.get("title") and not s.get("description"):
+                return None
             return UIDirective(
                 component=ComponentName.ProductDraftSuggestion,
                 props=draft,
@@ -2396,6 +2403,8 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
         s = (draft.get("suggestion") or {}) if isinstance(draft, dict) else {}
         conf = s.get("confidence", 0)
         title = s.get("title", "")
+        if not title and conf <= 0:
+            return None
         return (
             f"I think this is: {title}. Confidence {conf:.0%}. "
             "Approve or edit the suggestion below."
