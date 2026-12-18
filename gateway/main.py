@@ -407,8 +407,11 @@ async def lifespan(app: FastAPI):
 
         # Give the agent a media fetcher so UPLOAD tools (product image / digital
         # file) can pull WhatsApp media bytes via the Meta port.
+        # Keep a reference to the original factory to avoid recursion.
+        _original_get_agent = _get_agent
+
         def _wire_media_fetcher():
-            agent = _get_agent()
+            agent = _original_get_agent()
             if agent is not None and getattr(agent, "_media_fetcher", None) is None:
                 agent._media_fetcher = wa_port.fetch_media
             return agent
@@ -418,6 +421,7 @@ async def lifespan(app: FastAPI):
         app.state.whatsapp_adapter._agent_factory = _wire_media_fetcher
         app.state.whatsapp_adapter._backend_factory = _get_backend
 
+        # Also wrap the module-level getter so other callers get the fetcher.
         _get_agent = _wire_media_fetcher  # noqa: F811 — wrap the factory
         logger.info("WhatsApp adapter initialised (provider=%s, echo=%s)", config["wa_provider"], config["whatsapp_echo_mode"])
 
@@ -843,3 +847,4 @@ if __name__ == "__main__":
 
     cfg = _load_config()
     uvicorn.run(create_app(), host=cfg["gateway_host"], port=cfg["gateway_port"])
+
