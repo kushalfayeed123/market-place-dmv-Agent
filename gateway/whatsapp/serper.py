@@ -177,8 +177,9 @@ def _normalise_serper_item(item: dict[str, Any], rank: int, city_token: str | No
         return None
     title = item.get("title", "") or ""
     snippet = item.get("snippet", "") or ""
+    sellers_results = item.get("sellersResults")
     price = item.get("price") or item.get("priceText") or (
-        (sr := item.get("sellersResults")) and sr.get("price") if isinstance(sr, dict) else None
+        sellers_results.get("price") if isinstance(sellers_results, dict) else None
     )
     if not price and isinstance(item.get("richSnippet"), dict):
         price = item.get("richSnippet", {}).get("price")
