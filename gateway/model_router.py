@@ -198,7 +198,7 @@ class FailoverBackend(ModelBackend):
         # Only use models explicitly flagged as vision-capable.
         candidates = [e for e in self._models if e.spec.supports_vision]
         if not candidates:
-                return {"error": "vision_unavailable", "reasoning": "no vision-capable models configured"}
+            return {"error": "vision_unavailable", "reasoning": "no vision-capable models configured"}
         last: dict[str, Any] = {"error": "vision_unavailable", "reasoning": "no model attempted"}
         for entry in candidates:
             if not entry.is_available:
