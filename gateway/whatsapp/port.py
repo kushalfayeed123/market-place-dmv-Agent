@@ -114,7 +114,12 @@ class WhatsAppPort(abc.ABC):
 def truncate_text(body: str, limit: int = MAX_TEXT_LENGTH) -> str:
     if len(body) <= limit:
         return body
-    return body[: limit - 1] + "…"
+    cut = body[: limit - 1]
+    # Prefer a word boundary so the last visible word is never cut in half.
+    space = cut.rfind(" ")
+    if space > limit * 0.5:
+        cut = cut[:space]
+    return cut.rstrip() + "…"
 
 
 class FakeWhatsAppClient(WhatsAppPort):

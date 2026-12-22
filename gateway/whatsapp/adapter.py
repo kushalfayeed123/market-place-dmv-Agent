@@ -82,29 +82,63 @@ def markdown_to_whatsapp(text: str) -> str:
 
 
 def split_long_text(body: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
-    """Split a long body into multiple messages on paragraph boundaries so we
-    never cut mid-sentence. Falls back to hard truncation only when a single
-    paragraph exceeds the limit."""
+    """Split a long body into multiple messages so no word is ever cut in half.
+
+    Prefers paragraph boundaries, then line boundaries, then whitespace between
+    words. A single token longer than ``limit`` (e.g. an unbroken URL) is the
+    only case that gets hard-split, since there is no word boundary to honour.
+    """
     if len(body) <= limit:
         return [body]
-    paragraphs = body.split("\n\n")
+
     chunks: list[str] = []
-    current = ""
-    for para in paragraphs:
-        candidate = f"{current}\n\n{para}" if current else para
+
+    def _flush() -> None:
+        nonlocal _current
+        if _current.strip():
+            chunks.append(_current.strip())
+        _current = ""
+
+    def _add_word(word: str) -> None:
+        """Append a word, breaking on the boundary — never mid-word."""
+        nonlocal _current
+        if len(word) > limit:
+            # Single unbroken token (URL, hash): no boundary exists. Break it
+            # at the limit but keep the remainder for the next chunk instead of
+            # truncating it away entirely.
+            _flush()
+            while len(word) > limit:
+                chunks.append(word[:limit])
+                word = word[limit:]
+            _current = word
+            return
+        candidate = f"{_current} {word}" if _current else word
         if len(candidate) <= limit:
-            current = candidate
-            continue
-        if current:
-            chunks.append(current)
-            current = ""
-        if len(para) > limit:
-            for i in range(0, len(para), limit):
-                chunks.append(truncate_text(para[i:i + limit], limit))
+            _current = candidate
         else:
-            current = para
-    if current:
-        chunks.append(current)
+            _flush()
+            _current = word
+
+    _current = ""
+    # Split on paragraphs first; within a paragraph, split on hard lines, then
+    # accumulate word by word.
+    for para in body.split("\n\n"):
+        if not para.strip():
+            _flush()
+            continue
+        lines = para.split("\n")
+        for li, line in enumerate(lines):
+            is_last_line = li == len(lines) - 1
+            if _current and len(_current) + len(line) + 1 > limit:
+                _flush()
+            for word in line.split(" "):
+                if word:
+                    _add_word(word)
+                else:
+                    _current = (_current + " ") if _current else _current
+            if not is_last_line and _current:
+                _flush()
+    _flush()
     return chunks or [truncate_text(body, limit)]
 
 
@@ -426,6 +460,7 @@ class WhatsAppAdapter:
 
         import uuid as _uuid
 
+        last_response: Any = None
         for msg in messages:
             msg_id = msg.get("id")
             wa_id = _normalize_wa_id(msg.get("from"))
@@ -437,7 +472,9 @@ class WhatsAppAdapter:
             # lost when the lock is held by another request.
             lock_key = _lock_key(wa_id)
             lock_token = _uuid.uuid4().hex
-            acquired = await self.redis.set(lock_key, lock_token, nx=True, ex=60)
+            # Lock TTL covers the full agent turn (turn_timeout is ~100s) so a
+            # slow turn cannot be overtaken by a concurrent second message.
+            acquired = await self.redis.set(lock_key, lock_token, nx=True, ex=120)
             if not acquired:
                 # Another request is processing for this wa_id; ack 200.
                 continue
@@ -450,7 +487,10 @@ class WhatsAppAdapter:
                     continue
 
                 try:
-                    return await self._process_message(
+                    # Process EVERY message in a batched webhook (Meta can
+                    # deliver several at once); previously only the first was
+                    # handled and the rest were silently dropped with a 200.
+                    last_response = await self._process_message(
                         msg, msg_id, wa_id, lock_key, lock_token
                     )
                 except Exception:
@@ -463,7 +503,7 @@ class WhatsAppAdapter:
                         wa_id,
                         "Something went wrong on my end — please try again in a moment.",
                     )
-                    return Response(status_code=200)
+                    last_response = Response(status_code=200)
             finally:
                 # Release the lock only if we still hold it.
                 try:
@@ -475,7 +515,7 @@ class WhatsAppAdapter:
                 except Exception:
                     pass
 
-        return Response(status_code=200)
+        return last_response or Response(status_code=200)
 
     async def _process_message(
         self,
@@ -494,6 +534,8 @@ class WhatsAppAdapter:
                 user_token=None, user_id=None, role=None
             )
             session.session_id = session_id
+        # Remember the WhatsApp number so checkout can prefill buyer_phone.
+        session.wa_id = wa_id
 
         # â”€â”€ 4b. Identity resolve (M2): look up wa_id via backend internal
         # endpoint. If found and verified, bind a fresh short-lived token
@@ -1217,6 +1259,10 @@ class WhatsAppAdapter:
                 f"fulfillment_type={sugg.get('fulfillment_type','physical')}; "
                 f"price_minor={sugg.get('suggested_price_minor',0)}; "
                 f"currency={sugg.get('currency','NGN')}. "
+                "Resolve category_name to a real category_id via get_categories. "
+                "Pass status='active' so the product is published in the catalog. "
+                "If the system says I don't have a merchant/store yet, ask me for "
+                "my business name and call onboard_merchant first, then create it. "
                 "Then attach the photo I sent earlier as the product image."
             )
             session.pending_product_draft = None
@@ -1352,6 +1398,10 @@ class WhatsAppAdapter:
                             pass
                 if text_parts:
                     await _safe_send_text(self.port, wa_id, truncate_text(" ".join(text_parts)))
+                # Persist state mutated during the resumed turn (cart, history,
+                # pending confirmation) — without this the resumed checkout
+                # loses everything the agent did after linking.
+                await self.sessions.save_session(session)
 
     async def _finish_onboarding(
         self, session, wa_id: str, port: WhatsAppPort, config: dict
@@ -1448,6 +1498,9 @@ class WhatsAppAdapter:
                             pass
                 if text_parts:
                     await _safe_send_text(self.port, wa_id, truncate_text(" ".join(text_parts)))
+                # Persist state mutated during the resumed turn (cart, history,
+                # pending confirmation) — the resumed checkout must survive.
+                await self.sessions.save_session(session)
 
     # ------------------------------------------------------------------
     # Signature verification

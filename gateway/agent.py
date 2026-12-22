@@ -14,7 +14,6 @@ from typing import Any
 
 from gateway.money import format_money, llm_view
 from gateway.search_pipeline import search_catalog, tokenize
-from gateway.search_pipeline import search_catalog, tokenize
 from gateway.tokens import normalize_token
 
 from gateway.debug import DebugTracer
@@ -147,6 +146,7 @@ def _drop_stale_credentials(session: "Session") -> None:
     session.user_token = None
     session.user_id = None
     session.role = None
+    session.merchant_id = None
 
 
 def _friendly_tool_error(error_kind: str) -> tuple[str, str]:
@@ -559,18 +559,6 @@ class Agent:
                             d = self._result_to_directive("search_external_stores", ext_result, session_id)
                             if d:
                                 yield {"type": "ui_directive", "directive": d}
-                            # If the external search DID return results, suppress any
-                            # "couldn't find / no results" miss text emitted earlier in
-                            # this same turn — never contradict a tool result.
-                            ext_items = (ext_result.get("data") or {}).get("items") or []
-                            if ext_items:
-                                tool_parts[:] = [
-                                    t for t in tool_parts
-                                    if not _is_miss_text(t)
-                                ]
-                                for i, (tn, txt, res, deferred) in enumerate(turn_summary_buffer):
-                                    if _is_miss_text(txt):
-                                        turn_summary_buffer[i] = (tn, "", res, deferred)
                             # If the external search DID return results, suppress any
                             # "couldn't find / no results" miss text emitted earlier in
                             # this same turn — never contradict a tool result.
@@ -1338,13 +1326,24 @@ class Agent:
                             return {
                                 "status": "error",
                                 "tool_name": tool_name,
-                                "message": "I couldn't determine your merchant id. Please complete merchant onboarding first.",
+                                "message": (
+                                    "You don't have a merchant/store record yet. Ask the user "
+                                    "for their business name, then call onboard_merchant"
+                                    "(business_name=...) and retry this action."
+                                ),
                                 "error_kind": "validation_error",
                             }
                 if tool_name == "get_merchant_by_owner":
                     # user_id is optional — default to the signed-in user.
                     if not args.get("user_id") and session.user_id:
                         args["user_id"] = session.user_id
+                if tool_name == "onboard_merchant":
+                    # The backend requires a slug; derive it from the business
+                    # name when the model omits it (models rarely invent one).
+                    biz = str(args.get("business_name", "")).strip()
+                    if biz and not args.get("slug"):
+                        slug = re.sub(r"[^a-z0-9]+", "-", biz.lower()).strip("-")[:60]
+                        args["slug"] = slug or "store"
                 if tool_name == "initiate_checkout":
                     cart_items = session.get_cart().get("items", [])
                     if not cart_items:
@@ -1363,6 +1362,11 @@ class Agent:
                     }
                     if "shipping_address" in args and "delivery_address" not in args:
                         args["delivery_address"] = args.pop("shipping_address")
+                    # The backend requires a contact phone for delivery orders.
+                    # On WhatsApp we already know the buyer's number — prefill
+                    # it so checkout does not dead-end on a 400.
+                    if not args.get("buyer_phone") and getattr(session, "wa_id", None):
+                        args["buyer_phone"] = f"+{session.wa_id}"
                 params, path_params, json_body = _build_call_args(meta, args, reserved)
                 body = await self._client.call(
                     meta.method, meta.path, token=token, params=params,
@@ -1701,13 +1705,18 @@ class Agent:
         if query and not _POLICY_QUERY.search(query) and not any(is_product_doc(d) for d in docs):
             live = await self._search_products({"q": query, "limit": top_k * 2}, session)
             if live["items"]:
-                if tokens:
-                    live["catalogue_miss"] = True
-                    live["catalogue_miss_query"] = query
-                    live["catalogue_miss_location"] = session.search_location or ""
+                # The catalogue DID have matches — return them plainly. Never
+                # flag a successful search as a catalogue miss, or the turn
+                # loop would fire an external-store search on top of real hits
+                # and the reply would contradict the rendered grid.
                 return live
-            # If the catalogue really has nothing, say so calmly.
-            return {"items": [], "query": query, "count": 0, "sources": []}
+            # If the catalogue really has nothing, flag the miss so the turn
+            # loop can offer external stores, then return the (empty) result.
+            if tokens:
+                live["catalogue_miss"] = True
+                live["catalogue_miss_query"] = query
+                live["catalogue_miss_location"] = session.search_location or ""
+            return live
 
         # ------------------------------------------------------------------
         # 4️⃣  Return whatever docs we have (KB may have non‑product docs only).
@@ -1770,48 +1779,6 @@ class Agent:
                 ):
                     return str(c.get("id", "")), c.get("name", "")
         return None
-
-    # ------------------------------------------------------------------
-    # Hydrate KB product documents into real product cards via the live catalog.
-    # ------------------------------------------------------------------
-    async def _hydrate_product_docs(self, product_hits: list[dict[str, Any]],
-                                    session: Session, limit: int) -> list[dict[str, Any]] | None:
-        """Fetch each KB product doc's product_id from the live catalog and
-        return a list of ProductCardView‑shaped dicts (name, price, id, etc.).
-        Returns None if every fetch fails."""
-        from mcp_server.tools.catalog import _map_product_card, _map_product_detail
-
-        seen_ids: set[str] = set()
-        cards: list[dict[str, Any]] = []
-
-        for d in product_hits[:limit]:
-            meta = d.get("metadata") or {}
-            pid = meta.get("product_id")
-            if not pid:
-                continue
-            if pid in seen_ids:
-                continue
-            seen_ids.add(pid)
-
-            try:
-                body = await self._client.call(
-                    "GET", "/catalog/products/{product_id}",
-                    token=None,
-                    path_params={"product_id": pid},
-                    correlation_id=session.session_id,
-                )
-                detail = _map_product_detail(body).model_dump()
-                card = _map_product_card(detail).model_dump()
-                # Preserve the KB relevance score in a lightweight prop so the
-                # model can still rank/order if it wishes.
-                card["_kb_score"] = d.get("score", 0.0)
-                cards.append(card)
-            except Exception:
-                logger.warning("hydrate product %s from KB failed", pid)
-                # continue to next pid; if we end up with zero cards we’ll fall
-                # back to the raw docs below.
-
-        return cards if cards else None
 
     # ------------------------------------------------------------------
     # Hydrate KB product documents into real product cards via the live catalog.
@@ -2290,7 +2257,11 @@ def _grid_props(data: dict[str, Any]) -> dict[str, Any]:
     total = int(props.get("total") or len(items))
     query = props.get("query") or ""
     lo, hi = min(amounts), max(amounts)
-    summary = f"{total} result{'s' if total != 1 else ''}" + (f" for \u201c{query}\u201d" if query else "")
+    # Describe what is actually rendered - the grid shows at most len(items).
+    if total > len(items):
+        summary = f"Showing {len(items)} of {total} results" + (f" for \u201c{query}\u201d" if query else "")
+    else:
+        summary = f"{total} result{'s' if total != 1 else ''}" + (f" for \u201c{query}\u201d" if query else "")
     summary += f", {format_money(lo, currency)}" + (f" to {format_money(hi, currency)}" if hi != lo else "")
     props["summary"] = summary
     if len(items) > 1 and lo != hi:
@@ -2355,7 +2326,11 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
                 return "I couldn't find any results on Markto — checking other stores."
             total = int(data.get("total") or count) if isinstance(data, dict) else count
             noun = "product" if tool_name == "search_products" or _looks_like_products(items) else "result"
-            noun += "" if total == 1 else "s"
+            plural = "" if total == 1 else "s"
+            # Report the count actually rendered, not the raw candidate total —
+            # "Found 300 products" next to a 20-item grid reads as a bug.
+            if total > count:
+                return f"Showing {count} of {total} {noun}" + (f" for '{query}'." if query else ".")
             return f"Found {total} {noun}" + (f" for '{query}'." if query else ".")
         return "Here's what I found."
 
@@ -2435,23 +2410,6 @@ def _result_to_text(tool_name: str, result: dict[str, Any]) -> str | None:
 
 def _looks_like_products(items: list) -> bool:
     return bool(items) and isinstance(items[0], dict) and "price" in items[0] and "name" in items[0]
-
-
-_MISS_PHRASES = (
-    "couldn't find any results",
-    "no results",
-    "couldn't find",
-    "nothing on markto",
-    "no products found",
-    "no external results",
-)
-
-
-def _is_miss_text(text: str) -> bool:
-    """True if a tool-summary text claims an absence of results (used to suppress
-    a miss line when a later sibling search in the SAME turn actually found hits)."""
-    t = (text or "").lower()
-    return any(p in t for p in _MISS_PHRASES)
 
 
 _MISS_PHRASES = (

@@ -39,6 +39,9 @@ class Session:
         # something the user said/shared or a saved value they agreed to keep.
         # Never inferred from phone, IP, profile, or delivery address.
         self.search_location: str | None = None
+        # WhatsApp phone number for this session (set by the channel adapter).
+        # Used to prefill buyer_phone at checkout — never shown to the model.
+        self.wa_id: str | None = None
         # Latest inbound WhatsApp media (image/audio/document) descriptor —
         # set by the adapter so the agent's product-creation flow can fetch and
         # upload it.  Never sent to the model as raw bytes; only the descriptor.
@@ -92,6 +95,7 @@ class Session:
             "history": self.history,
             "pending_confirmation": self.pending_confirmation,
             "search_location": self.search_location,
+            "wa_id": self.wa_id,
             "inbound_media": self.inbound_media,
             "pending_product_draft": self.pending_product_draft,
             "last_sent_text": self._last_sent_text,
@@ -111,6 +115,7 @@ class Session:
         s.history = list(data.get("history", []))[-HISTORY_LIMIT:]
         s.pending_confirmation = data.get("pending_confirmation")
         s.search_location = data.get("search_location")
+        s.wa_id = data.get("wa_id")
         s.inbound_media = data.get("inbound_media")
         s.pending_product_draft = data.get("pending_product_draft")
         s._last_sent_text = data.get("last_sent_text")

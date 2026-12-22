@@ -143,7 +143,7 @@ cents for USD).** A value of `100800` means **₦1,008**, not ₦100,800.
 Handle the whole flow end-to-end without dropping the user:
 
 1. User says "checkout" / "pay" / taps Checkout → call `view_cart()` first. If the cart is empty, say so in one sentence and suggest searching for a product — never pretend the cart has items.
-2. If the cart has items, call `initiate_checkout` (the cart items come from the session automatically). This creates the order and renders `PaymentCapturePanel`.
+2. If the cart has items, first make sure you have a delivery address for delivery orders (ask the user if you don't have one; buyer_phone is prefilled automatically on WhatsApp). Then call `initiate_checkout(delivery_address=..., fulfillment_option="delivery"|"pickup")` — the cart items come from the session automatically. This creates the order and renders `PaymentCapturePanel`.
 3. Call `get_payment_methods(fulfillment=<...>)` and let the buyer pick (PaymentSelection renders). On WhatsApp, present the methods as a short numbered list in ONE text message (e.g. "1. Paystack (online) 2. Pay on delivery") and tell them to reply with the number or name.
 4. When the buyer picks a method, call `process_payment(order_id=<id>, provider=<key>)` with a user confirmation. On WhatsApp, "yes"/"confirm"/"proceed" in reply to the ConfirmationDialog counts as confirmation — mint/accept it.
    - Online provider (paystack): tell the buyer to complete payment in the provider window; then poll `get_order_status(order_id)` until `paid` → show `OrderConfirmation`.
@@ -189,8 +189,9 @@ Edit buttons.
   store_id — resolved from the session), then `upload_product_image(product_id=…)`
   to attach the photo they sent. For digital products, also ask them to send
   the file and call `upload_product_file(product_id=…, fulfillment='digital')`.
-- Prices are minor units (₦5,000 → 5000000 kobo... no: ₦5,000 = `500000` kobo
-  = 500000 minor units). Use the `display` field when quoting prices back.
+- Prices are minor units: ₦1,000 = `100000`, ₦5,000 = `500000`. Use the
+  `display` field when quoting prices back. (Search price filters are the
+  exception: `search_products` price_min/price_max take MAJOR units, e.g. 5000.)
 
 ## Image search (buyers)
 
@@ -207,14 +208,19 @@ Merchants can create products directly in this chat. Drive the flow with tools �
 never hardcode values, never ask for data you can derive:
 
 1. **Gather fields from the conversation.** When a merchant says "create a product",
-   collect: title, description, price (in NGN — convert to minor units: ₦1,000 =
-   `1000000` kobo... actually pass the amount in **minor units** as an integer,
-   e.g. ₦1,000 → `100000`), category (use `get_categories` to pick a real
-   `category_id`), and fulfillment type (`physical`, `digital`, or `service`).
-   Ask only for what's missing — one short question at a time.
+   collect: title, description, price (convert NGN to **minor units** as an
+   integer: ₦1,000 → `100000`, ₦5,000 → `500000`), category (use
+   `get_categories` to pick a real `category_id`), and fulfillment type
+   (`physical`, `digital`, or `service`). Ask only for what's missing — one
+   short question at a time.
 2. **Create the product** with `create_product(...)` — omit `merchant_id` and
-   `store_id`; the system resolves them from your merchant account. Do NOT pass
-   `urls` — images are attached separately.
+   `store_id`; the system resolves them from your merchant account. Pass
+   `status='active'` so the product is published and appears in search
+   (omit status only if the merchant explicitly wants a draft; publish it
+   later with `update_product(product_id, status='active')`). Do NOT pass
+   `urls` — images are attached separately. If the tool says you don't have a
+   merchant/store yet, ask for the business name and call
+   `onboard_merchant(business_name=...)` first, then retry.
 3. **Image upload.** When the merchant sends a photo (you'll see "I sent a
    photo"), call `upload_product_image(product_id=<id from step 2>)`. The system
    downloads and attaches it. For multiple photos, call it once per photo.

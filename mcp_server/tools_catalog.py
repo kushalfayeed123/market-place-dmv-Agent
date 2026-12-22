@@ -302,6 +302,22 @@ LIST_MERCHANTS = ToolMeta(
     description="List all merchants. Admin only. Read-only.",
 )
 
+# ── Merchant onboarding ───────────────────────────────────────────────
+ONBOARD_MERCHANT = ToolMeta(
+    name="onboard_merchant",
+    method="POST",
+    path="/merchants/onboard",
+    risk_tier=RiskTier.MEDIUM,
+    requires_confirmation=False,
+    visible_to=frozenset({"merchant_owner"}),
+    description=(
+        "Create your merchant profile and primary store. Required ONCE before "
+        "creating products if you don't have a store yet (merchant accounts are "
+        "created without a store). Ask the user for their business name — never "
+        "invent one."
+    ),
+)
+
 # ── Product management (merchant) ─────────────────────────────────────
 CREATE_PRODUCT = ToolMeta(
     name="create_product",
@@ -313,8 +329,24 @@ CREATE_PRODUCT = ToolMeta(
     description=(
         "Create a new product. Medium risk — mutating, non-financial. "
         "Omit merchant_id/store_id — resolved from the signed-in merchant. "
+        "Pass status='active' to publish it in the catalog immediately; omitting "
+        "status leaves it as a draft that buyers cannot find. "
         "For digital products set fulfillment_type='digital'; the file itself is "
         "uploaded separately via upload_product_file."
+    ),
+)
+
+UPDATE_PRODUCT = ToolMeta(
+    name="update_product",
+    method="PATCH",
+    path="/catalog/products/{product_id}",
+    risk_tier=RiskTier.MEDIUM,
+    requires_confirmation=False,
+    visible_to=frozenset({"merchant_owner", "merchant_staff", "platform_admin"}),
+    description=(
+        "Update an existing product — e.g. publish a draft with status='active', "
+        "or change title, description, price, category or image URLs. Pass only "
+        "the product_id and the fields to change."
     ),
 )
 
@@ -590,7 +622,9 @@ ALL_TOOLS: tuple[ToolMeta, ...] = (
     UPDATE_PAYOUT_ACCOUNT,
     DELETE_PAYOUT_ACCOUNT,
     GET_MERCHANT_KYC_STATUS,
+    ONBOARD_MERCHANT,
     CREATE_PRODUCT,
+    UPDATE_PRODUCT,
     UPLOAD_PRODUCT_IMAGE,
     UPLOAD_PRODUCT_FILE,
     SUGGEST_PRODUCT_FROM_IMAGE,
@@ -629,8 +663,8 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "q": {"type": "string", "description": "Search keywords matched against product name, title, description, SKU, category, and merchant store name."},
             "category_id": {"type": "string", "description": "Restrict results to a single category id."},
             "merchant_id": {"type": "string", "description": "Restrict results to a single merchant/store."},
-            "price_min": {"type": "number", "description": "Lower price bound (inclusive), in the requested currency."},
-            "price_max": {"type": "number", "description": "Upper price bound (inclusive), in the requested currency."},
+            "price_min": {"type": "number", "description": "Lower price bound (inclusive) in MAJOR units (naira), e.g. 5000 for ₦5,000. The system converts to minor units — never pass kobo here."},
+            "price_max": {"type": "number", "description": "Upper price bound (inclusive) in MAJOR units (naira), e.g. 50000 for ₦50,000. The system converts to minor units — never pass kobo here."},
             "currency": {"type": "string", "description": "ISO currency code, e.g. 'NGN' or 'USD'.", "default": "NGN"},
             "skip": {"type": "integer", "description": "Pagination offset.", "default": 0},
             "limit": {"type": "integer", "description": "Page size.", "default": 20},
@@ -677,15 +711,13 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "initiate_checkout": {
         "type": "object",
         "properties": {
-            "items": {"type": "array", "description": "Cart items to checkout.", "items": {"type": "object"}},
-            "shipping_address": {"type": "object", "description": "Shipping address for physical goods."},
-            "payment_method": {
-                "type": "string",
-                "description": "Payment method: 'paystack' for online card/mobile money checkout, or 'pay_on_delivery' for merchant-confirmed payment on delivery.",
-                "default": "paystack",
-            },
+            "items": {"type": "array", "description": "Cart items to checkout (auto-filled from the current cart when omitted).", "items": {"type": "object"}},
+            "delivery_address": {"type": "object", "description": "Delivery address {line1, city, state, ...} — REQUIRED for delivery orders; ask the user for it when missing."},
+            "shipping_address": {"type": "object", "description": "Alias for delivery_address."},
+            "buyer_phone": {"type": "string", "description": "Buyer contact phone (auto-filled from the WhatsApp number when omitted)."},
+            "fulfillment_option": {"type": "string", "enum": ["delivery", "pickup"], "description": "How the order is fulfilled."},
         },
-        "required": ["items"],
+        "required": [],
     },
     "get_order_status": {
         "type": "object",
@@ -831,6 +863,16 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         },
         "required": ["merchant_id", "provider", "currency", "external_ref"],
     },
+    "onboard_merchant": {
+        "type": "object",
+        "properties": {
+            "business_name": {"type": "string", "description": "The user's business/store name — ask the user, never invent one."},
+            "slug": {"type": "string", "description": "URL-safe slug; auto-derived from business_name when omitted."},
+            "city": {"type": "string", "description": "Business city (optional)."},
+            "country": {"type": "string", "description": "ISO 3166-1 alpha-2 country code, e.g. 'NG' (optional)."},
+        },
+        "required": ["business_name"],
+    },
     "create_product": {
         "type": "object",
         "properties": {
@@ -838,15 +880,36 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "slug": {"type": "string", "description": "URL-safe slug."},
             "description": {"type": "string", "description": "Product description."},
             "fulfillment_type": {"type": "string", "description": "physical, digital, or service."},
-            "base_price_amount": {"type": "integer", "description": "Price in minor units (e.g. kobo)."},
+            "base_price_amount": {"type": "integer", "description": "Price in MINOR units (kobo): ₦1,000 = 100000."},
             "base_price_currency": {"type": "string", "description": "ISO currency code.", "default": "NGN"},
-            "category_id": {"type": "string", "description": "Category id."},
+            "category_id": {"type": "string", "description": "Category id (from get_categories — never invent one)."},
             "merchant_id": {"type": "string", "description": "Merchant id (looked up if omitted)."},
             "store_id": {"type": "string", "description": "Store id (looked up if omitted)."},
             "urls": {"type": "array", "description": "Product image URLs.", "items": {"type": "string"}},
-            "status": {"type": "string", "description": "draft, active, or suspended."},
+            "status": {
+                "type": "string",
+                "description": (
+                    "'active' publishes the product in the catalog immediately; 'draft' saves it "
+                    "unpublished (the backend default). Use 'active' unless the merchant explicitly "
+                    "wants to keep it as a draft."
+                ),
+            },
         },
         "required": ["title"],
+    },
+    "update_product": {
+        "type": "object",
+        "properties": {
+            "product_id": {"type": "string", "description": "The product to update."},
+            "title": {"type": "string", "description": "New title."},
+            "description": {"type": "string", "description": "New description."},
+            "status": {"type": "string", "description": "'active' publishes, 'draft' unpublishes, 'suspended' suspends."},
+            "base_price_amount": {"type": "integer", "description": "New price in minor units (kobo)."},
+            "base_price_currency": {"type": "string", "description": "ISO currency code."},
+            "category_id": {"type": "string", "description": "New category id."},
+            "urls": {"type": "array", "description": "Product image URLs.", "items": {"type": "string"}},
+        },
+        "required": ["product_id"],
     },
     "upload_product_image": {
         "type": "object",

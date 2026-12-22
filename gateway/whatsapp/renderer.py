@@ -49,6 +49,20 @@ def _truncate(s: str, limit: int = 4096) -> str:
     return truncate_text(s, limit)
 
 
+def _order_total_display(total: Any) -> str:
+    """Render an order total: PriceView dicts become their display string so
+    the raw {'amount': …, 'currency': …} repr never leaks into a message."""
+    if isinstance(total, dict):
+        display = total.get("display")
+        if display:
+            return str(display)
+        try:
+            return format_price(int(total.get("amount") or 0), total.get("currency") or "NGN")
+        except (TypeError, ValueError):
+            return ""
+    return str(total) if total else ""
+
+
 # ── Renderer ───────────────────────────────────────────────────────────────
 
 def _render_product_card(p: dict) -> SentMessage:
@@ -164,10 +178,18 @@ def _render_cart_summary(cart_items: list[dict]) -> SentMessage:
 
 
 def _render_payment_selection(providers: list[dict]) -> SentMessage:
-    """Render PaymentSelection: buttons for available methods."""
+    """Render PaymentSelection: buttons for available methods.
+
+    Meta rejects interactive messages with zero buttons, so when nothing is
+    selectable we fall back to plain text instead of sending an empty list.
+    """
     buttons: list[Button] = []
     for p in providers:
+        if not isinstance(p, dict):
+            continue
         key = p.get("key", "")
+        if not key:
+            continue
         name = p.get("label", key)
         if key == "pay_on_delivery":
             btn_title = "Pay on Delivery"
@@ -176,6 +198,12 @@ def _render_payment_selection(providers: list[dict]) -> SentMessage:
         # Meta caps button titles at 20 chars; truncate to avoid ValueError.
         btn_title = btn_title[:MAX_BUTTON_TITLE]
         buttons.append(Button(id=key, title=btn_title))
+    if not buttons:
+        return SentMessage(
+            to="",
+            kind="text",
+            body="No payment methods are available right now — please try again in a moment.",
+        )
     body = "Choose a payment method:"
     return SentMessage(to="", kind="buttons", body=body, buttons=buttons)
 
@@ -279,6 +307,7 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     product = props.get("product")
     product_id = props.get("product_id")
     provider = props.get("providers")
+    methods = props.get("methods")
     title = props.get("title", "")
     message = props.get("message", "")
     url = props.get("url")
@@ -296,7 +325,9 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     if component == "CartSummary":
         return _render_cart_summary(items or [])
     if component == "PaymentSelection":
-        return _render_payment_selection(provider or [])
+        # The agent emits props as {"methods": [...]}; older callers used
+        # {"providers": [...]}. Accept both or payment buttons never render.
+        return _render_payment_selection(provider or methods or [])
     if component == "ConfirmationDialog":
         return _render_confirmation_dialog(title or "Confirm", message or "")
     if component == "ProductDraftSuggestion":
@@ -304,11 +335,34 @@ def render_directive(component: str, props: dict[str, Any]) -> SentMessage:
     if component == "PaymentCapturePanel":
         url = url or ""
         return SentMessage(to="", kind="text", body=f"Pay now: {url}" if url else "Payment pending.")
-    if component in ("OrderList", "OrderDetail", "OrderSuccess", "OrderConfirmation", "FulfillmentTracker"):
+    if component == "CategoryList":
+        cats = props.get("items") or props.get("categories") or []
+        lines = [
+            f"• {c.get('name', '')}".rstrip()
+            for c in cats[:15]
+            if isinstance(c, dict) and c.get("name")
+        ]
+        if not lines:
+            return SentMessage(to="", kind="text", body="No categories found.")
+        return SentMessage(to="", kind="text", body="Categories:\n" + "\n".join(lines))
+    if component == "OrderList":
+        # Enumerate the orders instead of a bare "Order update." stub.
+        orders = props.get("orders") or props.get("items") or []
+        lines = []
+        for o in orders[:5]:
+            if not isinstance(o, dict):
+                continue
+            num = o.get("order_number") or o.get("id", "")
+            st = o.get("status", "")
+            tot = _order_total_display(o.get("total"))
+            lines.append(f"• {num}" + (f" — {st}" if st else "") + (f" ({tot})" if tot else ""))
+        body = "Your orders:\n" + "\n".join(lines) if lines else "You don't have any orders yet."
+        return SentMessage(to="", kind="text", body=body)
+    if component in ("OrderDetail", "OrderSuccess", "OrderConfirmation", "FulfillmentTracker"):
         # Short plain text summary
         order_number = props.get("order_number", "")
         status = props.get("status", "")
-        total = props.get("total", "")
+        total = _order_total_display(props.get("total"))
         body_parts: list[str] = []
         if order_number:
             body_parts.append(f"Order {order_number}")
