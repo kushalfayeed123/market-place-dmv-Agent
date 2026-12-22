@@ -196,6 +196,16 @@ def _extract_media(msg: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_REPLY_ID_RE = re.compile(r"\s*\[id:.+\]\s*$")
+
+
+def _strip_reply_id(text: str) -> str:
+    """Strip the ' [id:...]' suffix ``_extract_user_message`` appends to
+    interactive replies so literal handlers ('yes', 'approve', 'buyer', …)
+    can match the tapped button the same way they match typed text."""
+    return _REPLY_ID_RE.sub("", text or "").strip()
+
+
 def _normalize_wa_id(wa_id: str | None) -> str | None:
     """Strip a leading '+' and whitespace from a WhatsApp ID.
 
@@ -528,9 +538,12 @@ class WhatsAppAdapter:
         if session.user_token and not self.config.get("whatsapp_echo_mode"):
             if not await self._validate_token(session.user_token):
                 # Stale/expired token: clear and try to re-mint silently.
+                # merchant_id must be cleared too — a stale id would leak
+                # into merchant-scoped tools of the (now anonymous) session.
                 session.user_token = None
                 session.user_id = None
                 session.role = None
+                session.merchant_id = None
                 try:
                     token_info = await asyncio.wait_for(self._mint_session_token(wa_id), timeout=4.0)
                 except Exception:
@@ -621,7 +634,13 @@ class WhatsAppAdapter:
         confirmed_token = None
         pending = session.pending_confirmation
         if pending and isinstance(pending, dict) and not pending.get("step"):
-            low = (user_message or "").strip().lower()
+            # Interactive button replies arrive as "Yes [id:yes]" — strip the
+            # id suffix (and fall back to the raw button id) so tapping the
+            # Confirm button matches exactly like typing "yes".
+            low = _strip_reply_id(user_message).lower()
+            if not low:
+                m = re.search(r"\[id:([^\]]+)\]\s*$", user_message or "")
+                low = (m.group(1) if m else "").strip().lower()
             if low in ("yes", "confirm", "proceed", "checkout", "sure", "ok"):
                 token = f"confirm-{session.turn_counter}-{wa_id}"
                 tool_name = pending.get("tool_name", "initiate_checkout")
@@ -871,9 +890,16 @@ class WhatsAppAdapter:
                 return False
             # Only treat known transient errors as "keep the token".
             status = getattr(exc, "status_code", None)
-            if status in (502, 503, 504):
+            if status in (502, 503, 504) or kind == "backend_unreachable":
                 return True  # backend unreachable — don't lock the user out
-            # Any other error (TypeError, network failure, etc.) — fail closed.
+            if status is None and not isinstance(exc, TypeError):
+                # Timeouts / connection resets are transient — keeping the
+                # token prevents a backend blip from forcing the user through
+                # the sign-in/onboarding flow again mid-conversation.
+                logger.warning("token validation network error (keeping token): %r", exc)
+                return True
+            # Any other error (TypeError from a misconfigured client, etc.) —
+            # fail closed.
             logger.warning("token validation error (failing closed): %r", exc)
             return False
 
@@ -954,7 +980,9 @@ class WhatsAppAdapter:
         """
         state = session.pending_confirmation or {}
         step = state.get("step", "")
-        text = (user_message or "").strip()
+        # Strip any interactive-reply id suffix so stale button taps during
+        # onboarding ("buyer [id:buyer]") still match the literal answers.
+        text = _strip_reply_id(user_message)
         low = text.lower()
 
         # Expire stale onboarding state so users are never trapped indefinitely.
@@ -1061,6 +1089,10 @@ class WhatsAppAdapter:
                 "last_name": state.get("last_name", ""),
                 "role": state.get("role", "buyer"),
                 "display_name_hint": state.get("display_name_hint"),
+                # dry_run: probe the email conflict WITHOUT creating the
+                # account, so users who later say 'no' / 'change email …'
+                # never leave a stale account bound to the old email.
+                "dry_run": True,
             }
             _probe, probe_status = await self._backend_internal_status(
                 "/internal/whatsapp/register", probe_payload
@@ -1123,8 +1155,15 @@ class WhatsAppAdapter:
         draft = session.pending_product_draft or {}
         if draft.get("status") != "awaiting_approval":
             return False
-        text = (user_message or "").strip()
+        # Strip any interactive-reply id suffix so the Approve/Edit buttons
+        # ("Approve [id:approve_draft]") match the literal commands.
+        text = _strip_reply_id(user_message)
         low = text.lower()
+        if not low:
+            m = re.search(r"\[id:([^\]]+)\]\s*$", user_message or "")
+            if m and m.group(1).strip().lower() in ("approve_draft", "edit_draft", "approve", "yes"):
+                text = "approve" if m.group(1).strip().lower() != "edit_draft" else "edit"
+                low = text
 
         if low in ("cancel", "discard", "no"):
             session.pending_product_draft = None
@@ -1277,6 +1316,7 @@ class WhatsAppAdapter:
             session.user_token = None
             session.user_id = None
             session.role = None
+            session.merchant_id = None
         resume = state.get("resume_message")
         session.pending_confirmation = None
         await self.sessions.save_session(session)
@@ -1368,6 +1408,7 @@ class WhatsAppAdapter:
             session.user_token = None
             session.role = None
             session.user_id = reg.get("user_id") if reg else None
+            session.merchant_id = None
         resume = draft.get("resume_message")
         session.pending_confirmation = None
         await self.sessions.save_session(session)
